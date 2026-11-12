@@ -168,19 +168,14 @@ work_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-team-list-work.XXXXXX")"
 chmod 600 "$work_file"
 trap 'rm -f "$work_file"' EXIT INT TERM
 
-# The paths below reach internal/team-list.py inside a file, not on its
-# command line. On Windows (Git Bash) MSYS converts a native binary's argv but
-# never the contents of a file it reads, so a native Python cannot open
-# /c/Users/... and every team was skipped with FileNotFoundError (#881). Write
-# the mixed C:/Users/... form instead: one cygpath call for the whole teams
-# directory, nothing off Windows, where there is no cygpath.
-teams_dir_for_py="$TEAMS_DIR"
-if command -v cygpath >/dev/null 2>&1; then
-  teams_dir_for_py="$(cygpath -m "$TEAMS_DIR" 2>/dev/null)" || teams_dir_for_py="$TEAMS_DIR"
-  [ -n "$teams_dir_for_py" ] || teams_dir_for_py="$TEAMS_DIR"
-fi
-
 truncated=0
+# Paths inside the entries file never cross MSYS's native argv conversion.
+# Convert their shared prefix once so native Windows Python can open every
+# config, without starting cygpath once per team. Shell checks keep POSIX paths.
+entries_teams_dir="$TEAMS_DIR"
+if command -v cygpath >/dev/null 2>&1; then
+  entries_teams_dir="$(cygpath -m "$TEAMS_DIR")"
+fi
 if [ -d "$TEAMS_DIR" ]; then
   count=0
   for d in "$TEAMS_DIR"/*/; do
@@ -194,7 +189,7 @@ if [ -d "$TEAMS_DIR" ]; then
       break
     fi
     name="$(basename "$d")"
-    printf '%s\t%s\n' "$name" "$teams_dir_for_py/$name/config.json" >> "$work_file"
+    printf '%s\t%s/%s/config.json\n' "$name" "$entries_teams_dir" "$name" >> "$work_file"
   done
 fi
 
