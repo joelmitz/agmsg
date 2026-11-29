@@ -100,6 +100,27 @@ _agmsg_self_name_env_corroborated() {   # <terminal> <id> <team> <agent>
   [ "$seen" = "$want" ]
 }
 
+# The seat self-repair (scripts/lib/seat-self-repair.sh): a seat this hook has
+# just PROVED to be this session (its pane carries <team>:<agent> and the
+# placement record points at that pane, both read back) makes its own team state
+# consistent: its registration on this machine, its type's project hook, and its
+# type's own state (a Claude Code destination, a Grok session witness). The type
+# is the CLI this session runs in, from its own environment; a session that is
+# not one of those CLIs repairs nothing. Never fails the caller.
+_agmsg_self_name_self_repair() {   # <team> <agent> <project>
+  local team="$1" agent="$2" project="$3" type
+  # shellcheck disable=SC1091
+  . "$SKILL_DIR/scripts/lib/seat-self-repair.sh" 2>/dev/null || return 0
+  type="$(agmsg_seat_repair_session_type)"
+  [ -n "$type" ] || return 0
+  # The project as actas would see it: actas-claim.sh and join.sh resolve this
+  # same working directory against the registrations themselves.
+  # shellcheck disable=SC1091
+  . "$SKILL_DIR/scripts/lib/resolve-project.sh" 2>/dev/null || return 0
+  [ -n "$project" ] || project="$(agmsg_resolve_project "$(pwd)" "$type" "$team" 2>/dev/null || pwd)"
+  agmsg_seat_self_repair "$team" "$agent" "$type" "$project" ""
+}
+
 agmsg_self_name_on_action() {
   local team="${1:-}" agent="${2:-}" project="${3:-}" type="${4:-}"
   [ -n "$team" ] && [ -n "$agent" ] || return 0
@@ -148,6 +169,7 @@ agmsg_self_name_on_action() {
   if [ -n "$have" ] && [ "${have%%	*}" = "$ref" ] && [ "${have#*	}" = "$epoch" ] \
      && [ "$recorded" = "$ref" ] \
      && _agmsg_self_name_env_corroborated "$terminal" "$id" "$team" "$agent"; then
+    _agmsg_self_name_self_repair "$team" "$agent" "$project"
     return 0                                 # named AND recorded at where I am
   fi
 
@@ -231,6 +253,18 @@ agmsg_self_name_on_action() {
     agmsg_terminal_name_self_safe "" "$team" "$agent" "$project" "$type" record || true
   else
     agmsg_terminal_name_self_safe "" "$team" "$agent" "$project" "" || true
+  fi
+  # Proved only as the fast half proves it, read back rather than assumed from
+  # the naming call above (whose result is not checked): the placement record
+  # now points at this pane AND the pane carries this seat's label.
+  if declare -F agmsg_spawn_path >/dev/null 2>&1; then
+    recorded=""
+    rec="$(agmsg_spawn_path "$team" "$agent" 2>/dev/null || true)"
+    [ -n "$rec" ] && [ -f "$rec" ] && IFS=$'\t' read -r recorded _ < "$rec" 2>/dev/null || true
+    if [ "$recorded" = "$ref" ] \
+       && _agmsg_self_name_env_corroborated "$terminal" "$id" "$team" "$agent"; then
+      _agmsg_self_name_self_repair "$team" "$agent" "$project"
+    fi
   fi
   return 0
 }

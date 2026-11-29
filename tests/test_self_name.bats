@@ -67,7 +67,10 @@ EOF
   # shellcheck disable=SC1090
   source "$SKILL_DIR/scripts/lib/self-name.sh"
 }
-teardown() { teardown_test_env; }
+teardown() {
+  _dest_reap_holder
+  teardown_test_env
+}
 
 # The fakes below REMEMBER the label they are told to set, because #1130 makes
 # the fast half read it back: a fake that accepts a name and then answers
@@ -782,4 +785,361 @@ _placement() {   # <team> <agent> -> "<terminal>:<id>" or empty
   # It asked the pane, and it did NOT go listing panes to do it.
   grep -q '^herdr \[pane\] \[get\] \[w1:pB\]' "$ARGV_LOG"
   refute grep -q '\[pane\] \[list\]' "$ARGV_LOG"
+}
+
+# --- #2095: the destination self-repair -------------------------------------------------
+#
+# A Claude Code seat on agmsgd whose record has no destination records this
+# session at its first proved action, through actas-claim.sh (the same writer
+# actas uses). Each case sets up: agmsgd ready, a project of its own, the seat
+# joined with no terminal in the environment (join itself never names or keys).
+
+_dest_daemon_ready() {
+  sqlite3 "$RUN_DIR/install.db" < "$SKILL_DIR/scripts/daemon/schema.sql"
+  local boot
+  case "$(uname -s)" in
+    Darwin) boot="$(sysctl -n kern.bootsessionuuid)" ;;
+    Linux) boot="$(tr -d "[:space:]" < /proc/sys/kernel/random/boot_id 2>/dev/null || sed -n "s/^btime //p" /proc/stat)" ;;
+    *) skip 'POSIX beta executor evidence' ;;
+  esac
+  sqlite3 "$RUN_DIR/install.db" "UPDATE meta SET node_path='$(command -v node)'; UPDATE daemon_intent SET desired='on';
+    UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+}
+
+# A live process standing in for another session that holds a seat. It carries a
+# nonce in its argv, and it is signalled only after its argv is seen to carry
+# that nonce: a pid this shell started can be reused once the process is reaped.
+_DEST_HOLDER_PID=""
+_DEST_HOLDER_NONCE=""
+_dest_start_holder() {
+  _DEST_HOLDER_NONCE="agmsg-2095-holder-$$-$RANDOM"
+  # exec -a: the sleep itself is the holder, named after the nonce, so the pid
+  # that is checked and signalled is the only process (no child left behind).
+  bash -c 'exec -a "$1" sleep 60' holder "$_DEST_HOLDER_NONCE" &
+  _DEST_HOLDER_PID=$!
+}
+_dest_reap_holder() {
+  [ -n "${_DEST_HOLDER_PID:-}" ] || return 0
+  if ps -o command= -p "$_DEST_HOLDER_PID" 2>/dev/null | grep -qF -- "$_DEST_HOLDER_NONCE"; then
+    kill "$_DEST_HOLDER_PID" 2>/dev/null || true
+  fi
+  wait "$_DEST_HOLDER_PID" 2>/dev/null || true
+  _DEST_HOLDER_PID=""
+}
+
+_dest_project() {   # -> creates and prints a project directory
+  local p="$BATS_TEST_TMPDIR/proj"
+  mkdir -p "$p"
+  printf '%s' "$p"
+}
+
+_dest_join() {   # <team> <agent> <project>
+  env -u TMUX -u TMUX_PANE -u HERDR_ENV -u HERDR_PANE_ID -u HERDR_SOCKET_PATH \
+    bash "$SKILL_DIR/scripts/join.sh" "$1" "$2" claude-code "$3" >/dev/null
+}
+
+_dest_state() {   # <team> <agent>
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/seat-destination.sh"
+  agmsg_seat_destination_state "$1" "$2"
+}
+
+# Run an agmsg command as a Claude Code session <sid> in <project>.
+_dest_as_session() {   # <sid> <project> <command...>
+  local sid="$1" project="$2"; shift 2
+  (cd "$project" && env AGMSG_RESOLVE_PROJECT=0 AGMSG_AGENT_PID=$$ \
+    CLAUDE_CODE_SESSION_ID="$sid" CLAUDE_CODE_MESSAGING_SOCKET="uds:/tmp/cc-socks/$sid.sock" \
+    CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/claude" "$@")
+}
+
+@test "#2095: a seat joined mid-session records this session as its destination at its first inbox" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  [ "$(_dest_state team alice)" = missing:no_record ]
+
+  run _dest_as_session sid-repair "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: alice@team had no delivery destination; this session is now recorded as it, and agmsgd delivers here' <<<"$output"
+  [ "$(_dest_state team alice)" = ok ]
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/role-session.sh"
+  [ "$(agmsg_role_session_get team alice messaging_socket)" = /tmp/cc-socks/sid-repair.sock ]
+  [ "$(agmsg_role_session_get team alice session)" = sid-repair ]
+
+  # Recorded once: the next action is the one-file-read fast path, silently.
+  run _dest_as_session sid-repair "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  refute grep -qF 'delivery destination' <<<"$output"
+}
+
+@test "#2095: the self-repair never takes over a seat another live session holds" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  # Another live session (its own live process, a different session id) holds
+  # alice's actas lock, and no destination is recorded.
+  _dest_start_holder
+  local other="$_DEST_HOLDER_PID"
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  [ "$(actas_lock_claim team alice "sid-other.$other")" = ok ]
+  [ "$(_dest_state team alice)" = missing:no_record ]
+
+  run _dest_as_session sid-intruder "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: alice@team has no delivery destination, and another live session holds this name' <<<"$output"
+  grep -qF 'Run /agmsg actas alice in the session that is alice' <<<"$output"
+  # Nothing was written for the intruding session, and the lock is unchanged.
+  case "$(_dest_state team alice)" in missing:*) ;; *) false ;; esac
+  [ "$(actas_lock_read team alice | cut -f2)" = "sid-other.$other" ]
+}
+
+@test "#2095: join on another member's behalf publishes nothing for that member" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  # pm's session registers bob: a Claude Code session with a terminal, a session
+  # id and a messaging socket in its environment.
+  run _dest_as_session sid-pm "$proj" bash "$SKILL_DIR/scripts/join.sh" team bob claude-code "$proj"
+  [ "$status" -eq 0 ]
+  [ "$(_dest_state team bob)" = missing:no_record ]
+  refute grep -qF 'delivery destination' <<<"$output"
+}
+
+@test "#2095: the self-repair leaves a Monitor project's seats and locks alone" {
+  # agmsgd is not on: the project keeps the Monitor path.
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  run _dest_as_session sid-monitor "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  refute grep -qF 'delivery destination' <<<"$output"
+  # Named by the action, but no destination and no claim.
+  [ "$(_dest_state team alice)" = missing:no_destination ]
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  [ "$(actas_lock_read team alice | cut -f1)" != ok ]
+}
+
+@test "#2095: acting as a seat registered in another project records nothing and says nothing" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj other="$BATS_TEST_TMPDIR/elsewhere"
+  proj="$(_dest_project)"; mkdir -p "$other"
+  _dest_join team bob "$other"
+  _dest_join team alice "$proj"
+  # This session works in alice's project and sends as bob.
+  run _dest_as_session sid-here "$proj" bash "$SKILL_DIR/scripts/send.sh" team bob alice 'hi'
+  [ "$status" -eq 0 ]
+  refute grep -qF 'delivery destination' <<<"$output"
+  case "$(_dest_state team bob)" in missing:*) ;; *) false ;; esac
+}
+
+@test "#2095: the slow half repairs only once the placement record points at this pane" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  # The placement record cannot be written: its path is a directory. The pane is
+  # still labelled, so only the label would agree.
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/actas-lock.sh"
+  mkdir -p "$(agmsg_spawn_path team alice)"
+  run _dest_as_session sid-noplace "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  [ -z "$(_placement team alice)" ]
+  refute grep -qF 'delivery destination' <<<"$output"
+  case "$(_dest_state team alice)" in missing:*) ;; *) false ;; esac
+}
+
+# --- seat self-repair: registration, project hook, Grok witness --------------------------
+#
+# scripts/lib/seat-self-repair.sh, from the action hook and from SessionStart. The
+# roster is emptied the way a server rebuild leaves it: the member is there, with
+# no registration on this machine.
+
+_heal_empty_registrations() {   # <team> <agent>
+  local cfg="$SKILL_DIR/teams/$1/config.json"
+  jq --arg a "$2" '.agents[$a].registrations = []' "$cfg" > "$cfg.n" && mv "$cfg.n" "$cfg"
+}
+_heal_regs() {   # <team> <agent> -> "type|project" per registration
+  jq -r --arg a "$2" '.agents[$a].registrations[]? | "\(.type)|\(.project)"' "$SKILL_DIR/teams/$1/config.json"
+}
+_heal_member_id() { jq -r --arg a "$2" '.agents[$a].member_id // ""' "$SKILL_DIR/teams/$1/config.json"; }
+_heal_joined_count() { grep -c '"member_joined"' "$SKILL_DIR/teams/$1/roster.jsonl" 2>/dev/null || echo 0; }
+
+@test "self-repair: a member pulled back with no registration registers itself at its first inbox, as the same member" {
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  local id joined; id="$(_heal_member_id team alice)"; joined="$(_heal_joined_count team)"
+  _heal_empty_registrations team alice
+  [ -z "$(_heal_regs team alice)" ]
+
+  run _dest_as_session sid-heal "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: alice@team had no registration on this machine; registered it as claude-code for this project' <<<"$output"
+  [ "$(_heal_regs team alice)" = "claude-code|$proj" ]
+  [ "$(_heal_member_id team alice)" = "$id" ]
+  [ "$(_heal_joined_count team)" = "$joined" ]
+
+  # Consistent now: the next action says nothing.
+  run _dest_as_session sid-heal "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  refute grep -qF 'registration' <<<"$output"
+}
+
+@test "self-repair: a member registered anywhere else, or not in the roster at all, gets no registration here" {
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj other="$BATS_TEST_TMPDIR/elsewhere"
+  proj="$(_dest_project)"; mkdir -p "$other"
+  _dest_join team bob "$other"
+  _dest_join team alice "$proj"
+  run _dest_as_session sid-x "$proj" bash "$SKILL_DIR/scripts/send.sh" team bob alice 'hi'
+  [ "$status" -eq 0 ]
+  [ "$(_heal_regs team bob)" = "claude-code|$other" ]
+  refute grep -qF 'registration' <<<"$output"
+  # A name the roster does not know is never created.
+  run _dest_as_session sid-x "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team zed
+  [ "$(_heal_member_id team zed)" = "" ]
+}
+
+@test "self-repair: a seat in a project on agmsgd with no SessionStart hook installs it" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  [ ! -e "$proj/.claude/settings.local.json" ]
+  run _dest_as_session sid-hook "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: this project had no claude-code session hook for agmsgd; installed it' <<<"$output"
+  grep -qF "$SKILL_DIR/scripts/session-start.sh" "$proj/.claude/settings.local.json"
+  # It records no delivery choice: the project is on agmsgd as before.
+  # shellcheck disable=SC1090
+  source "$SKILL_DIR/scripts/lib/daemon-state.sh"
+  [ -z "$(agmsg_delivery_choice_get claude-code "$proj")" ]
+}
+
+@test "self-repair: a Grok seat registered after its session started writes its session witness at its first inbox" {
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  export GROK_HOME="$BATS_TEST_TMPDIR/grokhome"; mkdir -p "$GROK_HOME"
+  cat > "$GROK_HOME/active_sessions.json" <<JSON
+[ {"session_id": "sess-g", "pid": 17031, "pid_start": 1794767213378370, "cwd": "$proj", "opened_at": "2026-11-29T00:00:00Z"} ]
+JSON
+  env -u TMUX -u TMUX_PANE bash "$SKILL_DIR/scripts/join.sh" team gagent grok-build "$proj" >/dev/null
+  [ -z "$(ls "$RUN_DIR"/grok-seat.*.json 2>/dev/null)" ]
+  # RUN_DIR unset, as in a Grok tool shell: the witness path is this install's
+  # own run directory all the same.
+  run bash -c 'cd "$1" && env -u RUN_DIR AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-g bash "$2/scripts/inbox.sh" team gagent' _ "$proj" "$SKILL_DIR"
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: gagent@team had no session witness for this Grok session; wrote it' <<<"$output"
+  grep -q '"session_id": "sess-g"' "$RUN_DIR"/grok-seat.*.json
+  # Written from a tool call, inside a turn: past the welcome screen. A Stop hook
+  # installed during this session would not mark it.
+  grep -q '"first_turn_done": true' "$RUN_DIR"/grok-seat.*.json
+}
+
+@test "self-repair: SessionStart of a seat with no registration finds it from its own pane and records it" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  # An earlier session (its process now gone) named the pane and left the seat
+  # record; then the roster was rebuilt without this machine's registration.
+  (cd "$proj" && env AGMSG_RESOLVE_PROJECT=0 AGMSG_AGENT_PID=999999999 \
+    CLAUDE_CODE_SESSION_ID=sid-old CLAUDE_CODE_MESSAGING_SOCKET="uds:/tmp/cc-socks/sid-old.sock" \
+    CLAUDE_CONFIG_DIR="$BATS_TEST_TMPDIR/claude" bash "$SKILL_DIR/scripts/inbox.sh" team alice) >/dev/null 2>&1
+  _heal_empty_registrations team alice
+  rm -f "$RUN_DIR"/seat-ok.*
+  run _dest_as_session sid-new "$proj" bash "$SKILL_DIR/scripts/session-start.sh" claude-code "$proj" <<< '{"session_id":"sid-new"}'
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: alice@team had no registration on this machine; registered it as claude-code for this project' <<<"$output"
+  [ "$(_heal_regs team alice)" = "claude-code|$proj" ]
+  grep -qF 'agmsgd is running and will deliver to this session directly' <<<"$output"
+  [ "$(_dest_state team alice)" = ok ]
+}
+
+@test "self-repair: a Grok SessionStart with no registration finds the seat from its own pane, registers it and writes the witness" {
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  export GROK_HOME="$BATS_TEST_TMPDIR/grokhome"; mkdir -p "$GROK_HOME"
+  cat > "$GROK_HOME/active_sessions.json" <<JSON
+[ {"session_id": "sess-g2", "pid": 17031, "pid_start": 1794767213378370, "cwd": "$proj", "opened_at": "2026-11-29T00:00:00Z"} ]
+JSON
+  env -u TMUX -u TMUX_PANE bash "$SKILL_DIR/scripts/join.sh" team gagent grok-build "$proj" >/dev/null
+  # An earlier action named the pane; then the roster lost this machine's
+  # registration, and no witness is left.
+  (cd "$proj" && env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-old bash "$SKILL_DIR/scripts/inbox.sh" team gagent) >/dev/null 2>&1
+  _heal_empty_registrations team gagent
+  rm -f "$RUN_DIR"/grok-seat.*.json "$RUN_DIR"/seat-ok.*
+  run bash -c 'cd "$1" && env GROK_HOOK_EVENT=SessionStart GROK_SESSION_ID=sess-g2 bash "$2/scripts/internal/grok-session-start.sh" "$1"' _ "$proj" "$SKILL_DIR" <<<'{}'
+  [ "$status" -eq 0 ]
+  [ "$(_heal_regs team gagent)" = "grok-build|$proj" ]
+  grep -q '"session_id": "sess-g2"' "$RUN_DIR"/grok-seat.*.json
+  # From the SessionStart hook the session is still on its welcome screen.
+  grep -q '"first_turn_done": false' "$RUN_DIR"/grok-seat.*.json
+}
+
+@test "self-repair: a Grok witness of another session that is still alive is kept, and this session says so" {
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  export GROK_HOME="$BATS_TEST_TMPDIR/grokhome"; mkdir -p "$GROK_HOME"
+  # The other session's process: this test's own shell, which is alive.
+  cat > "$GROK_HOME/active_sessions.json" <<JSON
+[ {"session_id": "sess-old", "pid": $$, "pid_start": 1, "cwd": "$proj", "opened_at": "2026-11-29T00:00:00Z"},
+  {"session_id": "sess-new", "pid": 17031, "pid_start": 2, "cwd": "$proj", "opened_at": "2026-11-29T00:01:00Z"} ]
+JSON
+  env -u TMUX -u TMUX_PANE bash "$SKILL_DIR/scripts/join.sh" team gagent grok-build "$proj" >/dev/null
+  (cd "$proj" && env GROK_SESSION_ID=sess-old bash "$SKILL_DIR/scripts/internal/grok-session-start.sh" "$proj" <<<'{}')
+  grep -q '"session_id": "sess-old"' "$RUN_DIR"/grok-seat.*.json
+  run bash -c 'cd "$1" && env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-new bash "$2/scripts/inbox.sh" team gagent' _ "$proj" "$SKILL_DIR"
+  [ "$status" -eq 0 ]
+  grep -qF "agmsg: gagent@team's session witness belongs to another Grok session (pid $$) that is not confirmed gone, so it was kept" <<<"$output"
+  grep -q '"session_id": "sess-old"' "$RUN_DIR"/grok-seat.*.json
+  # Not consistent, so no stamp: the next action looks again.
+  [ ! -e "$RUN_DIR/seat-ok.team__gagent" ]
+}
+
+@test "self-repair: a project hook removed after the seat was found consistent is installed again at the next action" {
+  _dest_daemon_ready
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  _dest_join team alice "$proj"
+  _dest_as_session sid-hook "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice >/dev/null 2>&1
+  [ -f "$RUN_DIR/seat-ok.team__alice" ]
+  grep -qF "$SKILL_DIR/scripts/session-start.sh" "$proj/.claude/settings.local.json"
+  # Time passes with the roster and the seat record untouched (the stamp is the
+  # newest of them), and then only the hook goes.
+  sleep 1
+  touch "$RUN_DIR/seat-ok.team__alice"
+  rm "$proj/.claude/settings.local.json"
+  run _dest_as_session sid-hook "$proj" bash "$SKILL_DIR/scripts/inbox.sh" team alice
+  [ "$status" -eq 0 ]
+  grep -qF 'agmsg: this project had no claude-code session hook for agmsgd; installed it' <<<"$output"
+  grep -qF "$SKILL_DIR/scripts/session-start.sh" "$proj/.claude/settings.local.json"
+}
+
+@test "self-repair: a Grok type check that fails on the stamped fast path never fails inbox, and drops the stamp" {
+  _install_fake_tmux; _under_tmux /tmp/s 4242 %3
+  local proj; proj="$(_dest_project)"
+  export GROK_HOME="$BATS_TEST_TMPDIR/grokhome"; mkdir -p "$GROK_HOME"
+  cat > "$GROK_HOME/active_sessions.json" <<JSON
+[ {"session_id": "sess-old", "pid": $$, "pid_start": 1, "cwd": "$proj", "opened_at": "2026-11-29T00:00:00Z"},
+  {"session_id": "sess-new", "pid": 17031, "pid_start": 2, "cwd": "$proj", "opened_at": "2026-11-29T00:01:00Z"} ]
+JSON
+  env -u TMUX -u TMUX_PANE bash "$SKILL_DIR/scripts/join.sh" team gagent grok-build "$proj" >/dev/null
+  # The first session's own inbox writes its witness and stamps the seat.
+  run bash -c 'cd "$1" && env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-old bash "$2/scripts/inbox.sh" team gagent' _ "$proj" "$SKILL_DIR"
+  [ "$status" -eq 0 ]
+  [ -f "$RUN_DIR/seat-ok.team__gagent" ]
+  # A second session acts while the first is alive: the type check fails on the
+  # fast path, the command still succeeds, the witness stays, the stamp goes.
+  run bash -c 'cd "$1" && env AGMSG_RESOLVE_PROJECT=0 GROK_SESSION_ID=sess-new bash "$2/scripts/inbox.sh" team gagent' _ "$proj" "$SKILL_DIR"
+  [ "$status" -eq 0 ]
+  grep -qF 'No new messages.' <<<"$output"
+  grep -q '"session_id": "sess-old"' "$RUN_DIR"/grok-seat.*.json
+  [ ! -e "$RUN_DIR/seat-ok.team__gagent" ]
 }
