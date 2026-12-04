@@ -66,8 +66,8 @@ GH
   run bash -e "$CASE_DIR/sync"
   [ "$status" -eq 0 ]
   [ "$(cat "$GITHUB_OUTPUT")" = 'sync_status=no-http-code' ]
-  [[ "$output" == *'merge-upstream rc=7'* ]]
-  [[ "$output" == *'::error::merge-upstream failed (no-http-code)'* ]]
+  grep -Fq 'merge-upstream rc=7' <<< "$output"
+  grep -Fq '::error::merge-upstream failed (no-http-code)' <<< "$output"
 }
 
 @test "HTTP 409/401/403/422/404 とその他を固定の値に分類する" {
@@ -79,7 +79,7 @@ GH
     run bash -e "$CASE_DIR/sync"
     [ "$status" -eq 0 ]
     [ "$(cat "$GITHUB_OUTPUT")" = "sync_status=$expected" ]
-    [[ "$output" == *"::error::merge-upstream failed ($expected)"* ]]
+    grep -Fq "::error::merge-upstream failed ($expected)" <<< "$output"
   done
 }
 
@@ -146,12 +146,14 @@ GH
   [ "$status" -eq 0 ]
   grep -F 'Sync POST: ok → Verify: in-sync.' "$CASE_DIR/issue-body"
   grep -F 'Stage: tag sync failed.' "$CASE_DIR/issue-body"
-  ! grep -F 'Stage: release sync failed.' "$CASE_DIR/issue-body"
+  run grep -F 'Stage: release sync failed.' "$CASE_DIR/issue-body"
+  [ "$status" -eq 1 ]
   export TAGS_OUTCOME=success RELEASES_OUTCOME=failure
   run bash -e "$CASE_DIR/issue"
   [ "$status" -eq 0 ]
   grep -F 'Stage: release sync failed.' "$CASE_DIR/issue-body"
-  ! grep -F 'Stage: tag sync failed.' "$CASE_DIR/issue-body"
+  run grep -F 'Stage: tag sync failed.' "$CASE_DIR/issue-body"
+  [ "$status" -eq 1 ]
 }
 
 @test "Issue 本文に許可リスト外の値や不正な count を渡さない" {
@@ -159,5 +161,6 @@ GH
   run bash -e "$CASE_DIR/issue"
   [ "$status" -eq 0 ]
   grep -F 'Sync POST: unavailable → Verify: behind.' "$CASE_DIR/issue-body"
-  ! grep -F 'unexpected-' "$CASE_DIR/issue-body"
+  run grep -F 'unexpected-' "$CASE_DIR/issue-body"
+  [ "$status" -eq 1 ]
 }
