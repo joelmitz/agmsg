@@ -62,33 +62,68 @@ jobs:
       # 戻り値で成否を判定すると後者を失敗と誤判定するため、ここでは同期を
       # 試みるだけにして、成否は次の step で **実際の同期状態**を見て決める。
       - name: Sync main from upstream
+        id: sync
         if: env.SYNC_WRITE == 'true'
         env:
           GH_TOKEN: ${{ secrets.SYNC_UPSTREAM_TOKEN }}
         run: |
           set -uo pipefail
-          out="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" \
-                   -f branch=main 2>&1 || true)"
-          echo "$out"
+          if out=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" \
+                   -f branch=main 2>&1); then
+            rc=0
+          else
+            rc=$?
+          fi
+          if (( rc == 0 )); then
+            sync_status=ok
+          elif [[ "$out" =~ \(HTTP\ ([0-9]{3})\) ]]; then
+            case "${BASH_REMATCH[1]}" in
+              409|401|403|422|404) sync_status="http-${BASH_REMATCH[1]}" ;;
+              *) sync_status=http-other ;;
+            esac
+          else
+            sync_status=no-http-code
+          fi
+          printf 'sync_status=%s\n' "$sync_status" >> "$GITHUB_OUTPUT"
+          printf 'merge-upstream rc=%s\n' "$rc"
+          sed 's/^/merge-upstream: /' <<< "$out"
+          if [[ "$sync_status" != ok ]]; then
+            printf '::error::merge-upstream failed (%s); Verify determines the sync result.\n' "$sync_status"
+          fi
 
       # ★成否の正本。upstream に対して取りこぼしが 0 なら同期できている。
       # compare/{base}...{head} の ahead_by は head(=upstream) が base(=main) より
       # 何コミット先行しているか、すなわち **こちらが取りこぼしている数**。
       - name: Verify main is in sync with upstream
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cmp="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...fujibee:agmsg:main")"
-          missing="$(printf '%s' "$cmp" | jq -r '.ahead_by')"
-          local_only="$(printf '%s' "$cmp" | jq -r '.behind_by')"
-          echo "missing_from_upstream=${missing} fork_local_commits=${local_only}"
-          if [ "$missing" -ne 0 ]; then
-            echo "::error::main is still ${missing} commit(s) behind upstream after sync"
+          if ! cmp=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...fujibee:agmsg:main"); then
+            printf 'verify_status=query-failed\n' >> "$GITHUB_OUTPUT"
+            printf '::error::Could not query upstream comparison.\n'
             exit 1
           fi
+          if ! missing=$(jq -ers 'if length == 1 and (.[0].ahead_by | type == "number" and . >= 0 and . == floor)
+            then .[0].ahead_by else error("invalid ahead_by") end' <<< "$cmp") ||
+            [[ ! "$missing" =~ ^[0-9]+$ ]]; then
+            printf 'verify_status=query-failed\n' >> "$GITHUB_OUTPUT"
+            printf '::error::Invalid upstream comparison response.\n'
+            exit 1
+          fi
+          local_only=$(jq -r '.behind_by // "unknown"' <<< "$cmp")
+          printf 'missing_from_upstream=%s fork_local_commits=%s\n' "$missing" "$local_only"
+          printf 'missing=%s\n' "$missing" >> "$GITHUB_OUTPUT"
+          if [[ "$missing" != 0 ]]; then
+            printf 'verify_status=behind\n' >> "$GITHUB_OUTPUT"
+            printf '::error::main is still %s commit(s) behind upstream after sync\n' "$missing"
+            exit 1
+          fi
+          printf 'verify_status=in-sync\n' >> "$GITHUB_OUTPUT"
 
       - name: Sync missing upstream tags
+        id: tags
         env:
           GH_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.SYNC_UPSTREAM_TOKEN || github.token }}
         run: |
@@ -136,6 +171,7 @@ jobs:
             push --atomic --no-follow-tags "$fork" "${missing_refs[@]}"
 
       - name: Sync newly published upstream releases
+        id: releases
         env:
           GH_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.SYNC_UPSTREAM_TOKEN || github.token }}
           # 2026-11-26 00:00 JST 以降の公開分だけを引き継ぐ。
@@ -190,11 +226,45 @@ jobs:
         if: failure() && env.SYNC_WRITE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          SYNC_STATUS: ${{ steps.sync.outputs.sync_status }}
+          VERIFY_STATUS: ${{ steps.verify.outputs.verify_status }}
+          MISSING: ${{ steps.verify.outputs.missing }}
+          TAGS_OUTCOME: ${{ steps.tags.outcome }}
+          RELEASES_OUTCOME: ${{ steps.releases.outcome }}
         run: |
           set -uo pipefail
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           title="Sync fork with upstream failed"
-          body="The scheduled fork sync failed. Run: ${run_url}"
+          case "$SYNC_STATUS" in
+            ok|http-409|http-401|http-403|http-422|http-404|http-other|no-http-code) sync_status="$SYNC_STATUS" ;;
+            *) sync_status=unavailable ;;
+          esac
+          case "$VERIFY_STATUS" in
+            in-sync|query-failed) verify_status="$VERIFY_STATUS" ;;
+            behind)
+              verify_status=behind
+              if [[ "$MISSING" =~ ^[0-9]+$ ]]; then verify_status="behind $MISSING"; fi
+              ;;
+            *) verify_status=unavailable ;;
+          esac
+
+          body="The scheduled fork sync failed. Run: ${run_url}
+          Sync POST: ${sync_status} → Verify: ${verify_status}."
+          if [[ "$TAGS_OUTCOME" == failure ]]; then
+            body+=$'\nStage: tag sync failed.'
+          fi
+          if [[ "$RELEASES_OUTCOME" == failure ]]; then
+            body+=$'\nStage: release sync failed.'
+          fi
+          case "$sync_status" in
+            http-409) action='Resolve the merge conflict in a PR.' ;;
+            http-401|http-403) action='Check the expiry and permissions of SYNC_UPSTREAM_TOKEN.' ;;
+            *) action='Cause unconfirmed. Check the run log.' ;;
+          esac
+          if [[ "$TAGS_OUTCOME" == failure || "$RELEASES_OUTCOME" == failure ]]; then
+            action='Check the failed tag or release step in the run log.'
+          fi
+          body+=$'\n'"Next: $action"
           existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
             --search "in:title ${title}" --json number --jq '.[0].number // empty' || true)"
           if [ -n "$existing" ]; then
