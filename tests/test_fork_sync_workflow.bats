@@ -57,7 +57,7 @@ GH
   chmod +x "$CASE_DIR/gh"
 }
 
-@test "merge_type=none の成功と HTTP コードなしの終了7を bash -e 下で区別する" {
+@test "Sync distinguishes merge_type=none from exit 7 without an HTTP code under bash -e" {
   run bash -e "$CASE_DIR/sync"
   [ "$status" -eq 0 ]
   [ "$(cat "$GITHUB_OUTPUT")" = 'sync_status=ok' ]
@@ -70,7 +70,7 @@ GH
   grep -Fq '::error::merge-upstream failed (no-http-code)' <<< "$output"
 }
 
-@test "HTTP 409/401/403/422/404 とその他を固定の値に分類する" {
+@test "Sync maps HTTP 409 401 403 422 404 and other codes to fixed values" {
   for code in 409 401 403 422 404 500; do
     : > "$GITHUB_OUTPUT"
     export POST_MODE="$code"
@@ -83,7 +83,7 @@ GH
   done
 }
 
-@test "Verify は POST 成功後の遅れと同期済みを区別する" {
+@test "Verify distinguishes post-sync delay from in-sync" {
   run bash -e "$CASE_DIR/sync"
   [ "$status" -eq 0 ]
   [ "$(cat "$GITHUB_OUTPUT")" = 'sync_status=ok' ]
@@ -99,7 +99,7 @@ GH
   [ "$(cat "$GITHUB_OUTPUT")" = $'missing=0\nverify_status=in-sync' ]
 }
 
-@test "Verify は照会失敗・不正な count で非ゼロ終了する前に query-failed を残す" {
+@test "Verify records query-failed before exiting on query errors or invalid counts" {
   for mode in fail invalid; do
     : > "$GITHUB_OUTPUT"
     export COMPARE_MODE="$mode"
@@ -109,7 +109,7 @@ GH
   done
 }
 
-@test "新規 Issue に 409 の競合と遅れを含め、既存への追記では POST 成功後の遅れも説明する" {
+@test "Issue creation describes a 409 conflict and lag and issue updates explain post-sync delay" {
   export SYNC_STATUS=http-409 VERIFY_STATUS=behind MISSING=9
   run bash -e "$CASE_DIR/issue"
   [ "$status" -eq 0 ]
@@ -126,7 +126,7 @@ GH
   grep -F 'Cause unconfirmed. Check the run log.' "$CASE_DIR/issue-body"
 }
 
-@test "401/403 はトークン確認を案内し、422 と通信エラーは原因未特定とする" {
+@test "Issue suggests checking the token for 401 and 403 but leaves 422 and transport errors unconfirmed" {
   export VERIFY_STATUS=query-failed
   for SYNC_STATUS in http-401 http-403 http-422 no-http-code; do
     export SYNC_STATUS
@@ -140,7 +140,7 @@ GH
   done
 }
 
-@test "Verify 同期済みの後ではタグまたは Release の失敗段階を示す" {
+@test "Issue reports tag or release failure after Verify confirms synchronization" {
   export SYNC_STATUS=ok VERIFY_STATUS=in-sync MISSING=0 TAGS_OUTCOME=failure
   run bash -e "$CASE_DIR/issue"
   [ "$status" -eq 0 ]
@@ -156,7 +156,7 @@ GH
   [ "$status" -eq 1 ]
 }
 
-@test "Issue 本文に許可リスト外の値や不正な count を渡さない" {
+@test "Issue body omits values outside the allowlist and invalid counts" {
   export SYNC_STATUS='unexpected-output' VERIFY_STATUS=behind MISSING='unexpected-count'
   run bash -e "$CASE_DIR/issue"
   [ "$status" -eq 0 ]
