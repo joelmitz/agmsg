@@ -429,7 +429,9 @@ Bundled terminal drivers live at `scripts/drivers/terminals/<name>/`,
 mirroring the `types` (agent) axis layout: `terminal.conf` (read-only
 key=value manifest, never sourced) plus `ops.sh` (sourced bash exposing
 `terminal_*` functions — the axis prefix from §1.2). Shipped drivers:
-`herdr`, `tmux`, `plain`, `orca`.
+`herdr`, `tmux`, `plain`, `orca`, and the host terminal `muse` (Meta's hosted
+VM: `where` only, delivery `off`, woken by the runtime hook that
+`scripts/muse-hook.sh` installs; see its README).
 
 `terminal.conf` fields:
 
@@ -439,6 +441,10 @@ key=value manifest, never sourced) plus `ops.sh` (sourced bash exposing
 | `priority` | Lower numeric value is tried first during self-detection (§6.3) |
 | `backend` | One-line human description of what is being addressed |
 | `capabilities` | Space-separated list of operations this driver advertises as functional |
+| `host` | Optional, `1` when the whole machine or container is this terminal (an always-on host), so it is a fact about the install rather than about one pane. Only a `host=1` terminal is recorded in `run/install-terminal`. Pane and desktop-app terminals leave it out and keep per-session detection. |
+| `delivery_modes` | Optional. Space-separated delivery modes this terminal can carry (`monitor turn both agmsgd off`). Absent means all of them, so a terminal that does not declare it behaves as before. What can be chosen for a seat is the intersection of this list and the type's own `delivery_modes=`; `off` is always allowed. |
+
+`delivery_modes` is read, with the type's list, by `delivery.sh set`, `agmsg delivery` and `agmsg delivery modes`. The terminal comes from the install-level record `run/install-terminal` (one line, mode 0600), written once by `install.sh` or, if install found nothing, by the first `join.sh`, and only for a `host=1` terminal; with no record it is detected from the live environment and the output says which (`recorded` or `detected`). `where.sh` and `delivery.sh status` report a disagreement between the record and the live environment (`mismatch=recorded:<terminal>,live:<terminal>`) and never switch to the live answer. A mode outside the intersection is refused with a stated error naming the terminal, the mode and what is allowed.
 
 Example (`tmux/terminal.conf`):
 

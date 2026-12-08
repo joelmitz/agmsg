@@ -104,6 +104,7 @@ agmsg_load_renderable_skill_types
 #   copilot      -> ~/.copilot/skills/<cmd>/SKILL.md
 #   opencode     -> $OPENCODE_SKILL_DIR/SKILL.md
 #   hermes       -> $HERMES_SKILL_DIR/SKILL.md
+#   muse         -> $MUSE_SKILL_DIR/SKILL.md (~/workspace/custom-skills/<cmd>/ on a Muse VM, or AGMSG_MUSE_SKILLS_DIR)
 #   grok-build   -> $GROK_SKILL_DIR/SKILL.md
 #   antigravity  -> ~/.gemini/config/skills/<cmd>/SKILL.md (install_antigravity_skill)
 #
@@ -121,7 +122,19 @@ agmsg_load_renderable_skill_types
 # Adding a new type's OWN dedicated file at a new site below means adding
 # that type here too, or it will keep silently retyping the shared file the
 # way #1449 describes.
-AGMSG_TYPES_WITH_OWN_SKILL_FILE="claude-code copilot opencode hermes grok-build antigravity"
+# agmsg_muse_skills_root -> sets MUSE_SKILLS_ROOT to the directory Muse loads user
+# skills from, or "" when this is not a Muse VM and nothing names one.
+agmsg_muse_skills_root() {
+  MUSE_SKILLS_ROOT=""
+  if [ -n "${AGMSG_MUSE_SKILLS_DIR:-}" ]; then
+    [ -d "${AGMSG_MUSE_SKILLS_DIR%/}" ] && MUSE_SKILLS_ROOT="${AGMSG_MUSE_SKILLS_DIR%/}"
+  elif [ -d "$INSTALL_HOME/side-chats" ] || [ -d "$INSTALL_HOME/dreams" ]; then
+    MUSE_SKILLS_ROOT="$INSTALL_HOME/workspace/custom-skills"
+  fi
+  return 0
+}
+
+AGMSG_TYPES_WITH_OWN_SKILL_FILE="claude-code copilot opencode hermes muse grok-build antigravity"
 
 # Resolve a provenance version for the source being installed, so an installed
 # copy is uniquely identifiable even between tagged releases (the canonical
@@ -262,6 +275,133 @@ agmsg_install_stop_daemon() {   # <skill_dir>
   return 0
 }
 
+# The sync mode of this install, written once and never changed by an install or update.
+#   - a mode file already exists          -> kept, whatever it says
+#   - a connected team or one of our systemd units exists (an existing install, whether or
+#     not an engine is running right now)   -> `standalone`, so nothing moves by itself; only
+#     `remote.sh sync mode agmsgd` hands it over
+#   - nothing connected, a NEW install       -> `agmsgd`: agmsgd runs the engines from the start
+#   - nothing connected, an --update         -> left unwritten (no engine to move; the default
+#     for a missing file stays standalone)
+# Says which it chose. Best effort: nothing here may fail an install.
+agmsg_install_pin_sync_mode() {
+  local skill_dir="$1" kind="${2:-update}" chosen="" why=""
+  if [ -f "$skill_dir/run/sync-mode" ]; then
+    echo "  ~ sync mode: $(head -n 1 "$skill_dir/run/sync-mode" 2>/dev/null | tr -d ' \r') (kept as it was)"
+    return 0
+  fi
+  if grep -qsE '"connected_at"[[:space:]]*:[[:space:]]*"' "$skill_dir"/teams/*/config.json 2>/dev/null ||
+     ls "${HOME:-/nonexistent}"/.config/systemd/user/agmsg-remote-sync-*.service >/dev/null 2>&1; then
+    chosen=standalone; why="this install already syncs a team; move it with: remote.sh sync mode agmsgd"
+  elif [ "$kind" = fresh ]; then
+    chosen=agmsgd; why="new install; agmsgd runs the sync engines. Run them yourself instead with: remote.sh sync mode standalone"
+  else
+    echo "  ~ sync mode: not set (nothing is connected; standalone until set)"
+    return 0
+  fi
+  if mkdir -p "$skill_dir/run" 2>/dev/null && printf '%s\n' "$chosen" > "$skill_dir/run/sync-mode" 2>/dev/null; then
+    echo "  ✓ sync mode: $chosen ($why)"
+  else
+    echo "  ! could not record the sync mode; it stays standalone (set it with: remote.sh sync mode $chosen)"
+  fi
+  return 0
+}
+
+# An install that syncs its teams with engines it starts itself (sync mode standalone) is moved
+# to agmsgd by the update, so the user has nothing to decide or run. This is the same hand-over
+# `remote.sh sync mode agmsgd` does (it stops each standalone engine, disables the launchers it
+# replaces and records them under run/sync-handover so going back can name them), run once
+# agmsgd has been restarted on the new code. One line says what happened. Nothing here may
+# fail the update: when the hand-over cannot finish, the install is complete, the sync mode
+# stays standalone, and the line says what is left.
+agmsg_install_hand_over_to_agmsgd() {   # <skill_dir>
+  local skill="$1" mode out rc=0 first rest
+  [ -f "$skill/scripts/remote.sh" ] || return 0
+  mode="$(head -n 1 "$skill/run/sync-mode" 2>/dev/null | tr -d ' \r')" || mode=""
+  [ "$mode" = standalone ] || return 0
+  # A standalone that was chosen on purpose (the marker only `remote.sh sync mode standalone`
+  # writes) is kept, and the line says how to change it.
+  if [ -f "$skill/run/sync-mode-chosen" ]; then
+    echo "  ~ sync mode: standalone (kept: you chose it). To let agmsgd run the engines: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode agmsgd"
+    return 0
+  fi
+  # agmsgd was restarted just above; give it a moment to report ready, but only when it is turned
+  # on (an install that never turned it on has nothing to wait for).
+  local tries=1 attempt=1 intent=""
+  intent="$(sqlite3 "$skill/run/install.db" "SELECT desired FROM daemon_intent;" 2>/dev/null | tr -d '\r' || true)"
+  [ "$intent" != on ] || tries=8
+  while :; do
+    rc=0
+    out="$(bash "$skill/scripts/remote.sh" sync mode agmsgd 2>&1)" || rc=$?
+    [ "$rc" -ne 0 ] || break
+    case "$out" in *"agmsgd is not running"*) ;; *) break ;; esac
+    [ "$attempt" -lt "$tries" ] || break
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+  if [ "$rc" -eq 0 ]; then
+    echo "  ✓ sync mode: agmsgd. This install used to run its sync engines itself; agmsgd runs them now, and the launchers it replaced are recorded under run/sync-handover. Going back: bash $(printf '%q' "$skill/scripts/remote.sh") sync mode standalone"
+    return 0
+  fi
+  first="$(printf '%s\n' "$out" | sed -n '1p')"
+  rest="$(printf '%s\n' "$out" | sed -n '2,$p' | sed -n '1,6p')"
+  # The command writes the mode last and then removes the earlier explicit-standalone record, so
+  # it can fail AFTER the hand-over finished. Read the mode as it is now: when it is agmsgd the
+  # hand-over is done and nothing is put back; only the leftover record needs attention.
+  mode="$(head -n 1 "$skill/run/sync-mode" 2>/dev/null | tr -d ' \r')" || mode=""
+  if [ "$mode" = agmsgd ]; then
+    echo "  ✓ sync mode: agmsgd. The hand-over finished, and agmsgd runs the engines now." >&2
+    echo "  ! One leftover: ${first:-a record of an earlier explicit standalone could not be removed}" >&2
+    if [ -n "$rest" ]; then printf '%s\n' "$rest" | sed 's/^/    /' >&2; fi
+    return 0
+  fi
+  echo "  ! sync mode stays standalone for now (the hand-over to agmsgd did not finish): ${first:-it did not finish}" >&2
+  if [ -n "$rest" ]; then printf '%s\n' "$rest" | sed 's/^/    /' >&2; fi
+  agmsg_install_hand_over_recover "$skill"
+  echo "    What is left: once that is fixed, bash $(printf '%q' "$skill/scripts/remote.sh") sync mode agmsgd" >&2
+  return 0
+}
+
+# A hand-over that failed part way may already have stopped an engine and disabled the launcher
+# that ran it, and in standalone mode agmsgd runs nothing, so such a team would be left with no
+# sync. Every team the hand-over touched, or that was running before the update, gets its
+# standalone engine started again, and what each one is now is printed. A launcher the
+# hand-over disabled is named with the command that brings it back.
+agmsg_install_hand_over_recover() {   # <skill_dir>
+  local skill="$1" team record unit teams="" seen=" "
+  for team in ${AGMSG_RUNNING_TEAMS:-}; do teams="$teams $team"; done
+  for record in "$skill"/run/sync-handover/*.json; do
+    [ -f "$record" ] || continue
+    case "$(sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' "$record" 2>/dev/null | head -n 1)" in done|pending) teams="$teams $(basename "$record" .json)" ;; esac
+  done
+  for team in $teams; do
+    case "$seen" in *" $team "*) continue ;; esac
+    seen="$seen$team "
+    if bash "$skill/scripts/remote.sh" sync start "$team" >/dev/null 2>&1; then
+      echo "    ~ $team: its sync engine is running (standalone), as before the update" >&2
+    else
+      echo "    ! $team: its sync engine could not be started; run: bash $(printf '%q' "$skill/scripts/remote.sh") sync start $team" >&2
+    fi
+  done
+  for record in "$skill"/run/sync-handover/*.json; do
+    [ -f "$record" ] || continue
+    sed -n 's/.*"unit":"\([^"]*\)","enabled":"yes".*/\1/p' "$record" 2>/dev/null | while IFS= read -r unit; do
+      [ -n "$unit" ] && echo "    ! the launcher $unit was disabled by the hand-over; to bring it back: systemctl --user enable --now $unit" >&2
+    done
+  done
+  return 0
+}
+
+# Installs the Muse runtime hook; a failure is stated with the recovery line and
+# never stops the install.
+agmsg_install_muse_hook() {   # <skill_dir>
+  local skill_dir="$1"
+  if ! bash "$skill_dir/scripts/muse-hook.sh" install; then
+    echo "  ! the muse hook was not installed, so Muse is not woken by new mail; run:" >&2
+    echo "      bash $skill_dir/scripts/muse-hook.sh install" >&2
+  fi
+}
+
 agmsg_install_restart_daemon() {   # <skill_dir>
   local skill="$1" db="$1/run/install.db" intent op_gen state waited=0
   [ -f "$db" ] || return 0
@@ -272,9 +412,18 @@ agmsg_install_restart_daemon() {   # <skill_dir>
   # Tells the "stopped while enabled" warning that this gap is the update's own
   # restart. It expires by age, so a killed update cannot silence it for good.
   date +%s > "$skill/run/agmsgd-updating" 2>/dev/null || true
-  while [ "$waited" -lt 25 ]; do
+  # The old agmsgd is gone when its record says none: "ready" (it has not noticed the new
+  # files yet; up to 25 s) and "stopping" (it noticed and is ending its engines; up to 30 s
+  # more) both mean it still holds the install. Starting while it was "stopping" made the new
+  # one wait out its own timeout against a process that was about to exit (Muse, rc.11 walk).
+  local stopping_waited=0
+  while :; do
     state="$(sqlite3 "$db" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
-    [ "$state" = ready ] || break
+    case "$state" in
+      ready) [ "$waited" -lt 25 ] || break ;;
+      stopping) [ "$stopping_waited" -lt 30 ] || break; stopping_waited=$((stopping_waited + 1)) ;;
+      *) break ;;
+    esac
     waited=$((waited + 1))
     sleep 1
   done
@@ -294,6 +443,25 @@ agmsg_install_restart_daemon() {   # <skill_dir>
         printf '%s\n' "$start_output" >&2
         echo "  ~ the install operation lock was busy; trying once more" >&2
         sleep 2
+        start_rc=0
+        start_output="$(bash "$skill/scripts/daemon.sh" start --only-if-op-gen "$op_gen" 2>&1)" || start_rc=$?
+        ;;
+    esac
+  fi
+  # The old agmsgd can still be on its way out when the first start gives up (a slow stop):
+  # one more start, after waiting out a record that still says "stopping".
+  if [ "$start_rc" -ne 0 ]; then
+    case "$start_output" in
+      *"did not become ready in time"*)
+        printf '%s\n' "$start_output" >&2
+        echo "  ~ agmsgd was not ready in time (the previous one may have been shutting down); trying once more" >&2
+        stopping_waited=0
+        while [ "$stopping_waited" -lt 30 ]; do
+          state="$(sqlite3 "$db" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
+          [ "$state" = stopping ] || break
+          stopping_waited=$((stopping_waited + 1))
+          sleep 1
+        done
         start_rc=0
         start_output="$(bash "$skill/scripts/daemon.sh" start --only-if-op-gen "$op_gen" 2>&1)" || start_rc=$?
         ;;
@@ -1309,7 +1477,7 @@ while [[ $# -gt 0 ]]; do
       echo "Options:"
       echo "  --cmd <name>      Command & skill folder name (default: agmsg)"
       echo "                    Claude Code: /<cmd>, Codex/Gemini/Antigravity: \$<cmd>"
-      echo "  --agent-type <t>  Agent type: claude-code, codex, gemini, antigravity, opencode, hermes, cursor, grok-build, devin"
+      echo "  --agent-type <t>  Agent type: claude-code, codex, gemini, antigravity, opencode, hermes, muse, cursor, grok-build, devin"
       echo "                    codex, gemini, cursor, devin: selects the template the"
       echo "                    shared SKILL.md is rendered from. Other types leave the"
       echo "                    shared SKILL.md's type unchanged (codex on a fresh install);"
@@ -1616,6 +1784,13 @@ for line in sys.stdin:
     mkdir -p "$HERMES_SKILL_DIR" || exit 1
     agmsg_render_skill hermes "$SKILL_NAME" "$HERMES_SKILL_DIR/SKILL.md" || exit 1
   fi
+  # Refresh the Muse skill when it was installed (same reasoning as Copilot above).
+  agmsg_muse_skills_root
+  if [ -n "$MUSE_SKILLS_ROOT" ]; then
+    MUSE_SKILL_DIR="$MUSE_SKILLS_ROOT/$SKILL_NAME"
+    mkdir -p "$MUSE_SKILL_DIR" || exit 1
+    agmsg_render_skill muse "$SKILL_NAME" "$MUSE_SKILL_DIR/SKILL.md" || exit 1
+  fi
   # Refresh / install the Grok Build skill (same reasoning as Copilot above).
   GROK_SKILL_DIR="$INSTALL_HOME/.grok/skills/$SKILL_NAME"
   if [ -d "$INSTALL_HOME/.grok" ]; then
@@ -1808,6 +1983,11 @@ for line in sys.stdin:
     done <<< "$AGMSG_RESUME_TEAMS"
     unset _agmsg_team
   fi
+  # Refresh the Muse runtime hook on an update too (owner-checked; no-op elsewhere).
+  if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
+    agmsg_install_muse_hook "$SKILL_DIR"
+  fi
+  agmsg_install_pin_sync_mode "$SKILL_DIR" update
   agmsg_install_restart_daemon "$SKILL_DIR"
   echo "  ✓ Update complete"
   echo ""
@@ -1984,6 +2164,20 @@ if [ -d "$INSTALL_HOME/.hermes" ]; then
   echo "  + installed /$CMD_NAME skill to $INSTALL_HOME_SHOWN/.hermes/skills/"
 fi
 
+# --- Install Muse skill ---
+# Muse (Meta's personal agent) loads user skills from ~/workspace/custom-skills/<name>/SKILL.md
+# (its /opt/muse/skills/ is system-owned and read-only). It is installed there when this
+# is a Muse VM (~/side-chats or ~/dreams exists, markers only Muse's home has), or into
+# AGMSG_MUSE_SKILLS_DIR when that names an existing directory. Anywhere else nothing is
+# written. Runtime scripts and the shared SQLite store stay in ~/.agents/skills/<name>/.
+agmsg_muse_skills_root
+if [ -n "$MUSE_SKILLS_ROOT" ]; then
+  MUSE_SKILL_DIR="$MUSE_SKILLS_ROOT/$CMD_NAME"
+  mkdir -p "$MUSE_SKILL_DIR" || exit 1
+  agmsg_render_skill muse "$CMD_NAME" "$MUSE_SKILL_DIR/SKILL.md" || exit 1
+  echo "  + installed /$CMD_NAME skill to $MUSE_SKILLS_ROOT/"
+fi
+
 # --- Install Grok Build skill ---
 # Grok Build reads skills from ~/.grok/skills/<name>/SKILL.md (it also accepts
 # the cross-vendor ~/.agents/skills/ fallback, but the shared SKILL.md is
@@ -2010,6 +2204,20 @@ agmsg_install_op_phase_end || exit 1
 # the "Done" step below — the single source of truth for db/, teams/, and run/.
 # (A legacy inline copy used to run here too, which double-mutated the array and
 # produced invalid TOML on a fresh install; it has been removed.)
+
+# --- Record the terminal this install runs under (best effort) ---
+# Detected once, here, and kept in run/install-terminal; delivery reads it and
+# never re-detects behind it. Nothing is recorded when no terminal marker is found.
+bash "$SKILL_DIR/scripts/terminal-record.sh" once >/dev/null 2>&1 || true
+
+# On a Muse VM the runtime's own hook is what wakes the agent when mail waits.
+# A hook someone else wrote is left alone (muse-hook.sh says so). The install
+# goes on if the hook cannot be written, and says what to run.
+if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
+  agmsg_install_muse_hook "$SKILL_DIR"
+fi
+
+agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1

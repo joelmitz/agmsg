@@ -193,6 +193,28 @@ _restore_install() {   # [--marker <dir>] [install.sh args...]; default args: --
   refute grep -rqF -- "${src##*/}" "$FAKE_HOME"
 }
 
+@test "install: a fresh install on a Muse VM installs the hook with the main surface and no question" {
+  export AGMSG_MUSE_HOOKS_DIR="$FAKE_HOME/muse-hooks"
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=hatch-0001 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq 'muse hook installed' <<<"$output"
+  python3 -c "
+import json
+d = json.load(open('$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json'))
+assert d['delivery'] == {'surface': 'main'}, d['delivery']
+"
+}
+
+@test "install: a Muse hook that cannot be written is stated with the recovery command and the install finishes" {
+  : > "$FAKE_HOME/not-a-dir"
+  export AGMSG_MUSE_HOOKS_DIR="$FAKE_HOME/not-a-dir/hooks"
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=hatch-0001 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq 'the muse hook was not installed' <<<"$output"
+  grep -Fq 'muse-hook.sh install' <<<"$output"
+  [ -f "$SK/scripts/lib/storage.sh" ]
+}
+
 @test "install: fresh install ships scripts/lib and the commands actually run" {
   HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ -f "$SK/scripts/lib/storage.sh" ]
@@ -870,6 +892,66 @@ EOF
   [ "$(sort -u "$fake/argv-log" | wc -l | tr -d ' ')" = 1 ]
   [ "${output#*trying once more}" != "$output" ]
   [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "agmsg_install_restart_daemon: an old agmsgd that is still stopping is waited for, so the new start finds the install free" {
+  local fns fake="$FAKE_HOME/fake-skill-stopping"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',5); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('stopping');"
+  fns="$(_install_fns)"
+  cat > "$fake/scripts/daemon.sh" <<EOF
+#!/usr/bin/env bash
+sqlite3 "$fake/run/install.db" "SELECT state FROM daemon_owner;" > "$fake/seen-state"
+echo "agmsg daemon start: running"
+EOF
+  chmod +x "$fake/scripts/daemon.sh"
+  ( sleep 2; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none';" ) 3>&- &
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  wait
+  [ "$status" -eq 0 ]
+  [ "$(cat "$fake/seen-state")" = none ]
+}
+
+@test "agmsg_install_restart_daemon: a start that was not ready in time is tried once more, and a second success leaves no down record" {
+  local fns fake="$FAKE_HOME/fake-skill-slow"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',9); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  cat > "$fake/scripts/daemon.sh" <<EOF
+#!/usr/bin/env bash
+n=0; [ -f "$fake/tries" ] && n="\$(cat "$fake/tries")"
+n=\$((n + 1)); printf '%s\n' "\$n" > "$fake/tries"
+if [ "\$n" = 1 ]; then
+  echo "agmsg daemon start: did not become ready in time -- check 'agmsg daemon status'" >&2
+  exit 1
+fi
+echo "agmsg daemon start: running"
+EOF
+  chmod +x "$fake/scripts/daemon.sh"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$fake/tries")" = 2 ]
+  [ "${output#*trying once more}" != "$output" ]
+  [ "${output#*did not start after the update}" = "$output" ]
+  [ ! -f "$fake/run/down/agmsgd.json" ]
+}
+
+@test "agmsg_install_restart_daemon: a start that is never ready is tried twice and then recorded down with the recovery command" {
+  local fns fake="$FAKE_HOME/fake-skill-never"
+  mkdir -p "$fake/run" "$fake/scripts"
+  sqlite3 "$fake/run/install.db" "CREATE TABLE daemon_intent(desired TEXT, op_gen INT); INSERT INTO daemon_intent VALUES('on',2); CREATE TABLE daemon_owner(state TEXT); INSERT INTO daemon_owner VALUES('none');"
+  fns="$(_install_fns)"
+  cat > "$fake/scripts/daemon.sh" <<EOF
+#!/usr/bin/env bash
+n=0; [ -f "$fake/tries" ] && n="\$(cat "$fake/tries")"
+printf '%s\n' "\$((n + 1))" > "$fake/tries"
+echo "agmsg daemon start: did not become ready in time -- check 'agmsg daemon status'" >&2
+exit 1
+EOF
+  chmod +x "$fake/scripts/daemon.sh"
+  run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
+  [ "$(cat "$fake/tries")" = 2 ]
+  [ "${output#*agmsgd did not start after the update; run:}" != "$output" ]
 }
 
 @test "agmsg_install_restart_daemon: a permanent failure (no usable Node) is NOT retried" {
@@ -2776,7 +2858,7 @@ EOF
 # later run either.
 @test "install: bare --update preserves every renderable type's SKILL.md flavor (#846, #1449)" {
   local t dedicated expect
-  dedicated=" claude-code copilot opencode hermes grok-build antigravity "
+  dedicated=" claude-code copilot opencode hermes muse grok-build antigravity "
   while IFS= read -r t; do
     local cmd="agmsg-$t"
     expect="$t"
@@ -3952,4 +4034,40 @@ CYG
   grep -Fxq "  ~/.agents/skills/<cmd>/scripts/join.sh <team> <name> <type> <project>" "$out"
   HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --help > "$out" 2>&1
   grep -Fxq "  --cmd <name>    Select one installation under ~/.agents/skills" "$out"
+}
+
+# --- Muse skill (~/workspace/custom-skills/<name>/SKILL.md on a Muse VM) ---
+
+@test "install: no Muse skill on a machine without Muse's home markers, or when AGMSG_MUSE_SKILLS_DIR is missing" {
+  _restore_install
+  mkdir -p "$FAKE_HOME/workspace/custom-skills"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ ! -e "$FAKE_HOME/workspace/custom-skills/agmsg" ]
+  AGMSG_MUSE_SKILLS_DIR="$FAKE_HOME/missing" HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ ! -e "$FAKE_HOME/missing" ]
+  [ ! -e "$FAKE_HOME/workspace/custom-skills/agmsg" ]
+}
+
+@test "install: on a Muse VM the skill goes to ~/workspace/custom-skills, is refreshed, and uninstall removes it" {
+  _restore_install
+  local skill="$FAKE_HOME/workspace/custom-skills/agmsg/SKILL.md"
+  mkdir -p "$FAKE_HOME/side-chats"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ -f "$skill" ]
+  grep -q "whoami.sh \"\$(pwd)\" muse" "$skill"
+  grep -q "^name: agmsg" "$skill"
+  echo "tampered" > "$skill"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  refute grep -q "^tampered$" "$skill"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --yes
+  [ ! -e "$skill" ]
+  [ -d "$FAKE_HOME/workspace/custom-skills" ]
+}
+
+@test "install: AGMSG_MUSE_SKILLS_DIR names the Muse skill directory when it exists" {
+  _restore_install
+  local dir="$FAKE_HOME/elsewhere"
+  mkdir -p "$dir"
+  AGMSG_MUSE_SKILLS_DIR="$dir" HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ -f "$dir/agmsg/SKILL.md" ]
 }
