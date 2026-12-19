@@ -17,11 +17,20 @@ name: fork daily rerun 2nd
 # 判定ロジックには upstream の .github/scripts/unacquired-jobs.sh をそのまま使う。
 # Attempt 1 -> 2 の 1 回目の再実行は upstream の daily-rerun.yml が担当し、
 # このワークフローは run_attempt == 2 のときだけ動くため、2 回目以降には発火しない。
+# また、30 分の待機中に対象 run が手動再実行等で進んだ場合に備え、
+# run ID 単位で concurrency を直列化し、gh run rerun の直前に最新状態を再取得して
+# schedule / attempt 2 / completed / failure のままのときだけ実行する。
+# なお、最新状態取得と rerun API 呼び出しの間における手動操作との完全な原子性は
+# GitHub REST API の仕様上（rerun-failed は run ID のみを受け取るため）確保できない。
 
 on:
   workflow_run:
     workflows: [tests]
     types: [completed]
+
+concurrency:
+  group: fork-daily-rerun-2nd-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
 
 jobs:
   rerun-unacquired-2nd:
@@ -65,5 +74,11 @@ jobs:
           fi
           echo "Attempt $ATTEMPT: jobs that never got a runner:"
           printf '  %s\n' "$unacquired"
+          latest="$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '[.event, (.run_attempt | tostring), .status, (.conclusion // "")] | @tsv')"
+          IFS=$'\t' read -r latest_event latest_attempt latest_status latest_conclusion <<< "$latest"
+          if [ "$latest_event" != "schedule" ] || [ "$latest_attempt" != "2" ] || [ "$latest_status" != "completed" ] || [ "$latest_conclusion" != "failure" ]; then
+            echo "Run $RUN_ID is now event=$latest_event attempt=$latest_attempt status=$latest_status conclusion=$latest_conclusion; nothing to re-run."
+            exit 0
+          fi
           gh run rerun "$RUN_ID" -R "$REPO" --failed
           echo "Re-ran the failed and cancelled jobs of $RUN_URL a second time."

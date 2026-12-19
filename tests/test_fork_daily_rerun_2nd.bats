@@ -12,6 +12,7 @@ setup() {
   : > "$GH_LOG"
   export PATH="$CASE_DIR/bin:$PATH"
   export REPO=o/r RUN_ID=88 ATTEMPT=2 RUN_URL=https://example.invalid/run/88
+  export LATEST_RUN=$'schedule\t2\tcompleted\tfailure'
   NOT_ACQUIRED='The job was not acquired by Runner of type hosted even after multiple attempts'
 
   awk '
@@ -35,6 +36,8 @@ case "$1 $2" in
     cat "$FIX/ann/$id" 2>/dev/null || true ;;
   "api --paginate")
     cat "$FIX/jobs.json" ;;
+  "api repos/"*"/actions/runs/"*)
+    printf '%s\n' "$LATEST_RUN" ;;
   *)
     printf '%s\n' "$*" >> "$GH_LOG" ;;
 esac
@@ -75,9 +78,27 @@ JSON
   [ ! -s "$GH_LOG" ]
 }
 
-@test "fork-daily-rerun-2nd workflow conditions and 30-minute wait" {
+@test "does not re-run if latest attempt is already 3 or higher" {
+  printf '%s\n' "$NOT_ACQUIRED" > "$FIX/ann/101"
+  LATEST_RUN=$'schedule\t3\tcompleted\tfailure' run bash -e "$CASE_DIR/rerun.sh"
+  [ "$status" -eq 0 ]
+  [ ! -s "$GH_LOG" ]
+  grep -Fq 'attempt=3' <<< "$output"
+}
+
+@test "does not re-run if target run is already in progress" {
+  printf '%s\n' "$NOT_ACQUIRED" > "$FIX/ann/101"
+  LATEST_RUN=$'schedule\t2\tin_progress\t' run bash -e "$CASE_DIR/rerun.sh"
+  [ "$status" -eq 0 ]
+  [ ! -s "$GH_LOG" ]
+  grep -Fq 'status=in_progress' <<< "$output"
+}
+
+@test "fork-daily-rerun-2nd workflow conditions, concurrency, and 30-minute wait" {
   grep -q 'workflows: \[tests\]' "$WORKFLOW"
   grep -q "github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 2" "$WORKFLOW"
+  grep -q 'group: fork-daily-rerun-2nd-\${{ github.event.workflow_run.id }}' "$WORKFLOW"
+  grep -q 'cancel-in-progress: false' "$WORKFLOW"
   grep -q '^      contents: read$' "$WORKFLOW"
   grep -q '^      actions: write$' "$WORKFLOW"
   grep -q 'run: sleep 1800' "$WORKFLOW"
