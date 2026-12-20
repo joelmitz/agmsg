@@ -1418,25 +1418,25 @@ storage_sync_apply_pull() {
   # server-chosen string and the shell was quoting discipline. Both costs go
   # together. The page is parsed by a single jq that emits, after a leading
   # record count, one quarantine-flag frame followed by every record's
-  # eighteen fields as raw values, all separated by NUL bytes; the loop below
+  # twenty fields as raw values, all separated by NUL bytes; the loop below
   # reads them with `read -d ''` into plain variables. Nothing server-chosen
   # is ever parsed as shell again -- the class #930 had to defend is gone,
   # not guarded.
   #
   # The framing is sound because a NUL can never appear inside a value jq
-  # emits: fourteen fields (type, next_after, server_seq, id,
+  # emits: fifteen fields (type, next_after, server_seq, id,
   # server_received_at, envelope.*, status, policy_revision,
-  # local_security_revision, reason, projection.kind) still refuse the whole
+  # local_security_revision, reason, projection.kind, and history_low) refuse the whole
   # record's page outright if they hold one, naming the record and the field
   # -- these are the fields every UPDATE in this function uses to find a
   # SPECIFIC existing row, so a corrupt one cannot be trusted to name itself,
   # let alone be stripped and reused as if clean (identifier poisoning: a
   # DIFFERENT record's real id, with U+0000 appended, would strip down to
   # that record's own wire id and land this record's outcome on it instead).
-  # The remaining four -- projection.from_agent/to_agent/body/created_at,
+  # The remaining five -- projection.from_agent/to_agent/body/created_at/body_hex,
   # never used to look up or update a different row -- have U+0000 stripped
   # unconditionally instead, with the leading flag frame naming whether any
-  # of the four held it; the shell routes a flagged record to per-record
+  # of the five held it; the shell routes a flagged record to per-record
   # quarantine rather than losing the whole page to it (#940's own
   # regression: one bad body made a team impossible to ever pull again). The
   # old pipeline silently stored a NUL-holding body MANGLED -- the byte
@@ -1560,10 +1560,9 @@ storage_sync_apply_pull() {
   record_index=0
   while [ "$record_index" -lt "$page_count" ]; do
     record_index=$((record_index + 1))
-    # #940 per-record: one extra frame ahead of the eighteen, naming whether
-    # ANY of this record's fields held U+0000. jq has already stripped the
-    # byte from every value below regardless of the flag (a no-op when it was
-    # never there), so the framing can never break on it again -- the flag is
+    # #940 per-record: one extra frame ahead of the twenty fields, naming whether
+    # any of the five payload fields held U+0000. jq strips it from payload
+    # values and rejects the page if a non-payload field contains it. The flag is
     # read, and branched on, before any of those values are trusted.
     if ! IFS= read -r -d '' nul_flag <&3; then
       _sqlite_sync_apply_fail "record $record_index ended mid-frame at the NUL flag"
