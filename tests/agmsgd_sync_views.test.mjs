@@ -1,0 +1,634 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { EventEmitter } from 'node:events';
+import { createSyncSupervisor } from '../scripts/daemon/sync-supervisor.mjs';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ENDPOINT = 'https://cloud.example/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
+
+// A throwaway install: the scripts are copied so the files they derive their install
+// root from point at the copy, never at a real one.
+function install(t, mode) {
+  const root = mkdtempSync(path.join(tmpdir(), 'agmsg-sync-views-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  cpSync(path.join(REPO, 'scripts'), path.join(root, 'scripts'), { recursive: true });
+  chmodSync(path.join(root, 'scripts', 'remote.sh'), 0o755);
+  mkdirSync(path.join(root, 'run'), { recursive: true });
+  mkdirSync(path.join(root, 'teams', 'alpha'), { recursive: true });
+  writeFileSync(path.join(root, 'teams', 'alpha', 'config.json'), JSON.stringify({
+    name: 'alpha', remote_binding: { endpoint: ENDPOINT, connected_at: '2026-11-30T00:00:00Z', disconnected_at: null },
+  }));
+  if (mode) writeFileSync(path.join(root, 'run', 'sync-mode'), `${mode}\n`);
+  return root;
+}
+function cleanEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  for (const key of ['AGMSG_HOME', 'AGMSG_INSTALL_HOME', 'AGMSG_SYNC_CONNECTION_DIR', 'AGMSG_SYNC_SUPERVISED', 'INVOCATION_ID', 'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS']) {
+    if (!(key in extra)) delete env[key];
+  }
+  return env;
+}
+function engine(root, env) {
+  return spawnSync(process.execPath, [path.join(root, 'scripts', 'internal', 'remote-sync.mjs'), 'run', '--team', 'alpha'], { env: cleanEnv(env), encoding: 'utf8' });
+}
+function view(root, action, env = {}) {
+  return spawnSync(process.execPath, [path.join(root, 'scripts', 'internal', 'sync-view.mjs'), action, 'alpha'], { env: cleanEnv(env), encoding: 'utf8' });
+}
+function writeState(root, patch = {}) {
+  mkdirSync(path.join(root, 'run', 'sync-supervisor'), { recursive: true });
+  writeFileSync(path.join(root, 'run', 'sync-supervisor', 'alpha.json'), `${JSON.stringify({
+    type: 'sync_supervisor_state', team: 'alpha', state: 'running', reason: '', pid: 4242, started_at: new Date().toISOString(),
+    restarts: 1, failures: 0, next_retry_at: null, last_progress_at: null, updated_at: new Date().toISOString(), supervisor_pid: process.pid, ...patch,
+  })}\n`);
+}
+
+test('an engine started outside agmsgd under agmsgd mode ends with a line naming agmsgd and the unit to disable', (t) => {
+  const root = install(t, 'agmsgd');
+  const plain = engine(root, {});
+  assert.equal(plain.status, 13);
+  assert.match(plain.stderr, /run by agmsgd/);
+  assert.match(plain.stderr, /sync mode standalone/);
+  assert.doesNotMatch(plain.stderr, /systemctl/);
+  const unit = engine(root, { INVOCATION_ID: 'abc' });
+  assert.equal(unit.status, 13);
+  assert.match(unit.stderr, /systemctl --user disable --now agmsg-remote-sync-alpha\.service/);
+});
+
+test('the engine agmsgd starts is allowed, and standalone mode (or no mode file) is untouched', (t) => {
+  const root = install(t, 'agmsgd');
+  assert.notEqual(engine(root, { AGMSG_SYNC_SUPERVISED: 'agmsgd' }).status, 13);
+  const standalone = install(t, 'standalone');
+  assert.notEqual(engine(standalone, {}).status, 13);
+  const unset = install(t, null);
+  assert.notEqual(engine(unset, {}).status, 13);
+});
+
+test('the supervised engine gets the CA file paths recorded for its team, and nothing else from the recording', async (t) => {
+  const root = install(t, 'agmsgd');
+  const logs = [];
+  const run = (extraEnv = {}) => {
+    const spawned = [];
+    const supervisor = createSyncSupervisor({
+      installRoot: root, env: extraEnv, log: (m) => logs.push(m), isAlive: () => false, cmdlineOf: () => '',
+      spawnProcess: (cmd, args, opts) => { const child = new EventEmitter(); child.pid = 777; child.kill = () => true; spawned.push(opts.env); return child; },
+    });
+    return supervisor.pollOnce().then(() => spawned[0]);
+  };
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.ca.json'), JSON.stringify({ curl_ca_bundle: '/etc/ca/a.pem', node_extra_ca_certs: '/etc/ca/b.pem' }));
+  let env = await run();
+  assert.equal(env.CURL_CA_BUNDLE, '/etc/ca/a.pem');
+  assert.equal(env.NODE_EXTRA_CA_CERTS, '/etc/ca/b.pem');
+  env = await run({ NODE_EXTRA_CA_CERTS: '/own/ca.pem' });
+  assert.equal(env.NODE_EXTRA_CA_CERTS, '/own/ca.pem', 'an explicit value is kept');
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.ca.json'), JSON.stringify({ curl_ca_bundle: 'relative.pem', node_extra_ca_certs: '/x"y' }));
+  env = await run();
+  assert.equal(env.CURL_CA_BUNDLE, undefined);
+  assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
+  assert.equal(logs.filter((m) => /recorded CA file paths are not usable/.test(m)).length, 1, 'said once');
+});
+
+test('sync status and start under agmsgd read its state; stop and start leave and clear the hold file; a stale supervisor is reported as not running', (t) => {
+  const root = install(t, 'agmsgd');
+  const down = view(root, 'status');
+  assert.equal(down.status, 1);
+  assert.match(down.stdout, /agmsgd is not running/);
+  assert.match(down.stdout, /agmsg daemon start/);
+  writeState(root, { supervisor_pid: 2 ** 22 + 12345 });
+  assert.equal(view(root, 'status').status, 1, 'a state file from a dead supervisor is not agmsgd running');
+  writeState(root, { updated_at: '2020-01-01T00:00:00.000Z' });
+  assert.equal(view(root, 'status').status, 1, 'a state file nobody has refreshed is not agmsgd running');
+  writeState(root);
+  const up = view(root, 'status');
+  assert.equal(up.status, 0);
+  assert.match(up.stdout, /run by agmsgd: state running; pid 4242/);
+  const started = view(root, 'start');
+  assert.equal(started.status, 0);
+  assert.match(started.stdout, /running under agmsgd \(pid 4242\)/);
+  // The stand-down restart helper an engine of an older agmsg leaves behind for an update ends only
+  // on "started", or on "already running" naming a pid other than its own engine's. This line is
+  // what it reads under agmsgd: it must end there, not retry and record a false "engine down".
+  const helperCase = spawnSync('bash', ['-c',
+    'out="$1"; old="999"; case "$out" in *started*) echo done ;; *already*running*) case "$out" in *"pid $old)"*) echo retry ;; *) echo done ;; esac ;; *) echo retry ;; esac',
+    'helper', started.stdout.trim()], { encoding: 'utf8' });
+  assert.equal(helperCase.stdout.trim(), 'done', `an older stand-down helper would keep retrying on: ${started.stdout}`);
+  const hold = path.join(root, 'run', 'sync-supervisor', 'alpha.hold');
+  writeState(root, { state: 'held', pid: null });
+  const stopped = view(root, 'stop');
+  assert.equal(stopped.status, 0);
+  assert.ok(existsSync(hold), 'the stop request is the hold file');
+  writeState(root);
+  assert.equal(view(root, 'start').status, 0);
+  assert.equal(existsSync(hold), false, 'start clears it');
+  for (const out of [up, started, stopped]) assert.ok(!`${out.stdout}${out.stderr}`.includes('agsy_'));
+});
+
+test('sync start with agmsgd down says so, never starts an engine itself and exits non-zero', (t) => {
+  const root = install(t, 'agmsgd');
+  const result = view(root, 'start');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /agmsgd is not running/);
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false);
+});
+
+test('remote.sh sync mode reads and writes the mode file, and an unknown value is refused', (t) => {
+  const root = install(t, null);
+  const sh = (...args) => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', ...args], { env: cleanEnv({ AGMSG_TEST_DAEMON_HEALTH: 'ready' }), encoding: 'utf8' });
+  assert.match(sh('mode').stdout, /Sync mode: standalone/);
+  assert.match(sh('mode', 'agmsgd').stdout, /Sync mode: agmsgd/);
+  assert.equal(readFileSync(path.join(root, 'run', 'sync-mode'), 'utf8'), 'agmsgd\n');
+  assert.match(sh('mode').stdout, /Sync mode: agmsgd/);
+  assert.equal(sh('mode', 'both').status, 1);
+  assert.equal(readFileSync(path.join(root, 'run', 'sync-mode'), 'utf8'), 'agmsgd\n');
+  assert.match(sh('mode', 'standalone').stdout, /standalone/);
+});
+
+test('remote.sh sync start|stop|status under agmsgd mode are the views, and never start an engine', (t) => {
+  const root = install(t, 'agmsgd');
+  writeState(root);
+  const sh = (...args) => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', ...args], { env: cleanEnv(), encoding: 'utf8' });
+  const status = sh('status', 'alpha');
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /run by agmsgd/);
+  assert.match(sh('start', 'alpha').stdout, /running under agmsgd/);
+  writeState(root, { state: 'held', pid: null });
+  assert.equal(sh('stop', 'alpha').status, 0);
+  assert.ok(existsSync(path.join(root, 'run', 'sync-supervisor', 'alpha.hold')));
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false);
+});
+
+test('recording the CA paths writes paths only, skips a relative or odd path, and writes nothing when none is set', (t) => {
+  const root = install(t, null);
+  const source = readFileSync(path.join(REPO, 'scripts', 'remote.sh'), 'utf8');
+  const start = source.indexOf('_remote_record_ca_paths() {');
+  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  const record = (env) => spawnSync('bash', ['-c', `CONNECTION_ROOT="$1"; ${body}\n_remote_record_ca_paths alpha`, 'bash', root], { env: cleanEnv(env), encoding: 'utf8' });
+  const file = path.join(root, 'run', 'remote-sync.alpha.ca.json');
+  assert.equal(record({}).status, 0);
+  assert.equal(existsSync(file), false);
+  assert.equal(record({ CURL_CA_BUNDLE: '/etc/ca/a.pem' }).status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { curl_ca_bundle: '/etc/ca/a.pem', node_extra_ca_certs: '/etc/ca/a.pem' });
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(record({ CURL_CA_BUNDLE: '/etc/ca/a.pem', NODE_EXTRA_CA_CERTS: '/etc/ca/b.pem' }).status, 0);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).node_extra_ca_certs, '/etc/ca/b.pem');
+  rmSync(file);
+  record({ CURL_CA_BUNDLE: 'relative.pem' });
+  assert.equal(existsSync(file), false, 'a relative path is not recorded');
+  record({ CURL_CA_BUNDLE: '/etc/ca/"x.pem' });
+  assert.equal(existsSync(file), false, 'a quote is not recorded');
+});
+
+test('a single backslash in a CA path is not recorded, so the record is never invalid JSON', (t) => {
+  const root = install(t, null);
+  const source = readFileSync(path.join(REPO, 'scripts', 'remote.sh'), 'utf8');
+  const start = source.indexOf('_remote_record_ca_paths() {');
+  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  spawnSync('bash', ['-c', `CONNECTION_ROOT="$1"; ${body}\n_remote_record_ca_paths alpha`, 'bash', root], { env: cleanEnv({ CURL_CA_BUNDLE: '/etc/ca/a\\z.pem' }), encoding: 'utf8' });
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.ca.json')), false);
+});
+
+test('a restart is reported done only for an engine started for that request, never for the old one still running', (t) => {
+  const root = install(t, 'agmsgd');
+  writeState(root);
+  const result = view(root, 'restart');
+  assert.equal(result.status, 1, 'no supervisor consumed the request');
+  assert.match(result.stderr, /has not started sync/);
+});
+
+test('a stop while an engine started outside agmsgd still runs is answered with that fact, not as stopped', (t) => {
+  const root = install(t, 'agmsgd');
+  writeState(root, { state: 'held_elsewhere', pid: null, reason: 'stop requested, but an engine for this team (pid 777) was started outside agmsgd and is still running; agmsgd does not stop it' });
+  const result = view(root, 'stop');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /not stopped:.*pid 777/);
+});
+
+test('status shows the engine\'s own latest completed cycle, not the older copy in the supervisor state', (t) => {
+  const root = install(t, 'agmsgd');
+  writeState(root, { last_progress_at: '2026-12-01T21:13:58.000Z' });
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.cycles.json'), `${JSON.stringify({ type: 'sync_cycle_stamp', first_success_at: '2026-12-01T21:00:00.000Z', last_success_at: '2026-12-01T21:20:07.000Z' })}\n`);
+  const result = view(root, 'status');
+  assert.match(result.stdout, /last completed cycle 2026-12-01T21:20:07\.000Z/);
+  assert.doesNotMatch(result.stdout, /21:13:58/);
+});
+
+test('remote.sh status under agmsgd mode reports the agmsgd-run engine and gives no unit advice; standalone keeps the unit advice', (t) => {
+  const root = install(t, 'agmsgd');
+  const sysctl = path.join(root, 'fake-systemctl');
+  // an old unit that is installed but disabled and not running, as after a hand-over
+  writeFileSync(sysctl, `#!/bin/sh
+case "$*" in
+  *show*) printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;
+  *) exit 1 ;;
+esac
+`);
+  chmodSync(sysctl, 0o755);
+  writeState(root, { pid: 4242 });
+  const status = () => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'status', 'alpha'], { env: cleanEnv({ AGMSG_SYSTEMCTL: sysctl }), encoding: 'utf8' });
+  const under = status();
+  assert.match(under.stdout, /connected \(sync mode agmsgd: agmsgd runs the engine\)/);
+  assert.match(under.stdout, /run by agmsgd: state running; pid 4242/);
+  assert.doesNotMatch(under.stdout, /systemctl --user restart|engine inactive under systemd/);
+  writeFileSync(path.join(root, 'run', 'sync-mode'), 'standalone\n');
+  const alone = status();
+  assert.match(alone.stdout, /engine inactive under systemd; run: systemctl --user restart agmsg-remote-sync-alpha\.service/);
+});
+
+test('status --json under agmsgd mode takes engine_state and engine_pid from the supervisor view and names who runs it; the other keys stay', (t) => {
+  const root = install(t, 'agmsgd');
+  writeState(root, { state: 'backoff', pid: null });
+  const json = () => JSON.parse(spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'status', '--json', 'alpha'], { env: cleanEnv({}), encoding: 'utf8' }).stdout);
+  const under = json();
+  assert.equal(under.engine_runner, 'agmsgd');
+  assert.equal(under.engine_state, 'backoff');
+  assert.equal(under.engine_pid, null);
+  for (const key of ['local_team', 'endpoint', 'state', 'refusal', 'skipped']) assert.ok(key in under, key);
+  writeState(root, { state: 'running', pid: 4242 });
+  assert.deepEqual([json().engine_state, json().engine_pid], ['running', 4242]);
+  // a state file no live supervisor wrote lately is not reported as running
+  writeState(root, { state: 'running', pid: 4242, supervisor_pid: 999999, updated_at: '2020-01-01T00:00:00.000Z' });
+  assert.equal(json().engine_state, 'unknown');
+  writeFileSync(path.join(root, 'run', 'sync-mode'), 'standalone\n');
+  assert.equal(json().engine_runner, 'standalone');
+});
+
+test('sync status shows a next try only while the supervisor waits to start the engine, never beside a running one', (t) => {
+  const root = install(t, 'agmsgd');
+  const later = new Date(Date.now() + 60_000).toISOString();
+  writeState(root, { state: 'running', pid: 4242, next_retry_at: later });
+  assert.doesNotMatch(view(root, 'status').stdout, /next try/);
+  writeState(root, { state: 'backoff', pid: null, next_retry_at: later });
+  assert.match(view(root, 'status').stdout, /next try /);
+});
+
+test('status and sync status show the endpoint as scheme and host[:port]; the stored path is not printed, json and text, every mode, one team and all', (t) => {
+  const root = install(t, 'agmsgd');
+  const storedPath = ENDPOINT.split('/t/')[1]; // the path of the fixture's made-up address
+  writeState(root, { state: 'running', pid: 4242 });
+  const remote = (...args) => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), ...args], { env: cleanEnv({}), encoding: 'utf8' });
+  const outputs = () => [
+    remote('status', '--json', 'alpha'), remote('status', '--json'), remote('status', 'alpha'), remote('status'),
+    remote('sync', 'status', 'alpha'),
+  ].map(r => `${r.stdout}\n${r.stderr}`);
+  const json = JSON.parse(remote('status', '--json', 'alpha').stdout);
+  assert.equal(json.endpoint, 'https://cloud.example');
+  for (const mode of ['agmsgd', 'standalone']) {
+    writeFileSync(path.join(root, 'run', 'sync-mode'), `${mode}\n`);
+    for (const out of outputs()) assert.ok(!out.includes('agsy_') && !out.includes(storedPath), `${mode}: the stored path was printed`);
+  }
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.mode'), 'fetch\nfrom-now\n');
+  for (const out of outputs()) assert.ok(!out.includes('agsy_') && !out.includes(storedPath), 'fetch: the stored path was printed');
+  assert.equal(JSON.parse(remote('status', '--json', 'alpha').stdout).sync_mode, 'fetch');
+});
+
+// ---- hand-over ----
+
+function fakeSystemctl(root) {
+  // Enabled and active until `disable` is called, like a real unit.
+  const file = path.join(root, 'fake-systemctl');
+  writeFileSync(file, `#!/bin/sh
+echo "$@" >> "${root}/systemctl.log"
+case "$*" in
+  *show*) [ -f "${root}/unit-gone" ] && printf 'LoadState=not-found\\n' || printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;
+  *is-enabled*|*is-active*) [ -f "${root}/disabled" ] && exit 1; exit 0 ;;
+  *disable*) : > "${root}/disabled"; exit 0 ;;
+esac
+`);
+  chmodSync(file, 0o755);
+  return file;
+}
+// Started through a shell that exits at once, so the engine is reparented and reaped by
+// init: a child of this test process would stay a zombie that still answers signal 0.
+function orphan(script, t) {
+  const out = spawnSync('sh', ['-c', `"${process.execPath}" "${script}" run --team alpha >/dev/null 2>&1 </dev/null & echo $!`], { encoding: 'utf8' });
+  const pid = Number.parseInt(out.stdout.trim(), 10);
+  // The pid is only ever signalled while its command line still names this fixture's script:
+  // a pid that ended and was reused by someone else's process is left alone.
+  t.after(() => {
+    const command = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout;
+    if (command.includes(script) && command.includes(' run --team alpha')) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  });
+  return { pid };
+}
+// An engine the pidfile names, whose command line matches what the stop path checks.
+function fakeEngine(root, t) {
+  const script = path.join(root, 'scripts', 'internal', 'remote-sync.mjs'); // the copy in this throwaway install
+  writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+  const child = orphan(script, t);
+  writeFileSync(path.join(root, 'run', 'remote-sync.alpha.pid'), `${child.pid}\n`);
+  return child;
+}
+const handover = (root, env = {}) => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'handover', '--team', 'alpha'], { env: cleanEnv({ AGMSG_TEST_DAEMON_HEALTH: 'ready', ...env }), encoding: 'utf8' });
+
+test('hand-over ends the running engine through the stop path and records done; running it again is a no-op', (t) => {
+  const root = install(t, 'agmsgd');
+  const child = fakeEngine(root, t);
+  const first = handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root) });
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /Hand-over for 'alpha' is done/);
+  assert.throws(() => process.kill(child.pid, 0), 'the old engine is gone');
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false);
+  const record = JSON.parse(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8'));
+  assert.equal(record.state, 'done');
+  assert.equal(statSync(path.join(root, 'run', 'sync-handover', 'alpha.json')).mode & 0o777, 0o600);
+  assert.equal(handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root) }).status, 0);
+});
+
+test('a launcher that cannot be disabled leaves the engine serving, says pending and names the finishing command', (t) => {
+  const root = install(t, 'agmsgd');
+  const child = fakeEngine(root, t);
+  const sysctl = path.join(root, 'fake-systemctl');
+  writeFileSync(sysctl, `#!/bin/sh
+case "$*" in
+  *show*) printf 'LoadState=loaded\\nActiveState=active\\nSubState=running\\nMainPID=${child.pid}\\n' ;;
+  *disable*) exit 1 ;;
+esac
+`);
+  chmodSync(sysctl, 0o755);
+  const result = handover(root, { AGMSG_SYSTEMCTL: sysctl });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /pending: could not disable agmsg-remote-sync-alpha\.service/);
+  assert.match(result.stderr, /remote\.sh sync mode agmsgd/);
+  assert.doesNotThrow(() => process.kill(child.pid, 0), 'the engine keeps serving');
+  assert.equal(JSON.parse(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8')).state, 'pending');
+  const status = view(root, 'status');
+  assert.match(status.stdout, /Hand-over for 'alpha' is pending/);
+});
+
+test('an engine the pidfile does not name is reported with the finishing steps and never killed, and an engine of another install is not', (t) => {
+  const root = install(t, 'agmsgd');
+  const script = path.join(root, 'scripts', 'internal', 'remote-sync.mjs');
+  writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+  const foreign = orphan(script, t);
+  const result = handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root) });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, new RegExp(`pending: an engine \\(pid ${foreign.pid}\\) was started outside agmsgd`));
+  assert.doesNotThrow(() => process.kill(foreign.pid, 0), 'not killed');
+});
+
+test('an engine for a team of the same name in another install is not this install\'s foreign engine', (t) => {
+  const root = install(t, 'agmsgd');
+  const other = mkdtempSync(path.join(tmpdir(), 'agmsg-other-'));
+  t.after(() => rmSync(other, { recursive: true, force: true }));
+  const script = path.join(other, 'remote-sync.mjs');
+  writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+  orphan(script, t);
+  const result = handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root) });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('sync mode agmsgd runs the hand-over for connected teams; mode standalone does not touch engines', (t) => {
+  const root = install(t, null);
+  const child = fakeEngine(root, t);
+  const sh = (...args) => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', ...args], { env: cleanEnv({ AGMSG_SYSTEMCTL: fakeSystemctl(root), AGMSG_TEST_DAEMON_HEALTH: 'ready' }), encoding: 'utf8' });
+  assert.equal(sh('mode', 'standalone').status, 0);
+  assert.doesNotThrow(() => process.kill(child.pid, 0));
+  const result = sh('mode', 'agmsgd');
+  assert.match(result.stdout, /Sync mode: agmsgd/);
+  assert.match(result.stdout, /Hand-over for 'alpha' is done/);
+  assert.throws(() => process.kill(child.pid, 0));
+});
+
+test('the hand-over does not begin when agmsgd is not running: no engine touched, mode unchanged', (t) => {
+  const root = install(t, null);
+  const child = fakeEngine(root, t);
+  const result = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'agmsgd'], { env: cleanEnv({ AGMSG_TEST_DAEMON_HEALTH: 'stopped', AGMSG_SYSTEMCTL: fakeSystemctl(root) }), encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /agmsgd is not running.*no engine was touched/);
+  assert.match(result.stderr, /agmsg daemon start/);
+  assert.doesNotThrow(() => process.kill(child.pid, 0));
+  assert.equal(existsSync(path.join(root, 'run', 'sync-mode')), false);
+  assert.equal(existsSync(path.join(root, 'run', 'sync-handover')), false);
+});
+
+test('the mode file is written last: a team that does not release leaves the mode as it was', (t) => {
+  const root = install(t, 'standalone');
+  const script = path.join(root, 'scripts', 'internal', 'remote-sync.mjs');
+  writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+  orphan(script, t);
+  const result = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'agmsgd'], { env: cleanEnv({ AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: fakeSystemctl(root) }), encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /sync mode stays standalone/);
+  assert.equal(readFileSync(path.join(root, 'run', 'sync-mode'), 'utf8'), 'standalone\n');
+});
+
+test('the launcher is recorded with what it was before it is disabled, and standalone names the restore command', (t) => {
+  const root = install(t, 'agmsgd');
+  const sysctl = path.join(root, 'fake-systemctl');
+  writeFileSync(sysctl, `#!/bin/sh
+case "$*" in
+  *show*) printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;
+  *is-enabled*) [ -f "${root}/disabled" ] && exit 1; exit 0 ;;
+  *is-active*) [ -f "${root}/disabled" ] && exit 1; exit 0 ;;
+  *disable*) : > "${root}/disabled"; exit 0 ;;
+esac
+`);
+  chmodSync(sysctl, 0o755);
+  const env = { AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: sysctl };
+  assert.equal(handover(root, env).status, 0);
+  const record = JSON.parse(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8'));
+  assert.deepEqual(record.launchers, [{ unit: 'agmsg-remote-sync-alpha.service', enabled: 'yes', active: 'yes' }]);
+  const back = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'standalone'], { env: cleanEnv(env), encoding: 'utf8' });
+  assert.match(back.stdout, /systemctl --user enable --now agmsg-remote-sync-alpha\.service/);
+});
+
+test('session-start autostart under agmsgd mode starts nothing and says so only when agmsgd is down', (t) => {
+  const root = install(t, 'agmsgd');
+  const run = (health) => spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_DAEMON_HEALTH: health }), encoding: 'utf8' });
+  // the helper reads real daemon state; with no install.db that is not "ready"
+  const down = run('ready');
+  assert.match(down.stdout, /sync mode is agmsgd but agmsgd is not running/);
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false);
+});
+
+// The minimal install.db the daemon state reader asks: intent, owner, meta.
+function writeDaemonState(root, desired, ownerState) {
+  const db = path.join(root, 'run', 'install.db');
+  const sql = `CREATE TABLE IF NOT EXISTS daemon_intent(desired TEXT); CREATE TABLE IF NOT EXISTS daemon_owner(state TEXT, executor_pid INTEGER, executor_boot_id TEXT, executor_started_at TEXT, last_end_at TEXT, started_at TEXT, last_end_reason TEXT);
+CREATE TABLE IF NOT EXISTS meta(node_path TEXT); CREATE TABLE IF NOT EXISTS daemon_start_attempts(at TEXT, reason TEXT);
+DELETE FROM daemon_intent; DELETE FROM daemon_owner; DELETE FROM meta;
+INSERT INTO daemon_intent VALUES('${desired}'); INSERT INTO daemon_owner(state) VALUES('${ownerState}'); INSERT INTO meta VALUES('-');`;
+  const r = spawnSync('sqlite3', [db, sql], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+}
+
+test('session-start under agmsgd mode starts agmsgd again when it was turned on and is down, and says how to keep it', async (t) => {
+  const root = install(t, 'agmsgd');
+  writeDaemonState(root, 'on', 'none');
+  const marker = path.join(root, 'started');
+  const stub = path.join(root, 'start-stub.sh');
+  writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
+  const run = () => spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_SESSION_DAEMON_START: stub }), encoding: 'utf8' });
+  const first = run();
+  assert.match(first.stdout, /agmsgd was not running; it is being started now/);
+  assert.match(first.stdout, /agmsg daemon enable/);
+  for (let i = 0; i < 50 && !existsSync(marker); i++) await new Promise(r => setTimeout(r, 100));
+  assert.ok(existsSync(marker), 'the start ran');
+  assert.equal(existsSync(path.join(root, 'run', 'remote-sync.alpha.pid')), false, 'no engine is started here');
+  const second = run();
+  assert.match(second.stdout, /being started now/);
+  assert.doesNotMatch(second.stdout, /daemon enable/, 'the enable line is said once per install');
+});
+
+test('session-start under agmsgd mode leaves agmsgd that was turned off, or never on, as it is', (t) => {
+  const root = install(t, 'agmsgd');
+  const marker = path.join(root, 'started');
+  const stub = path.join(root, 'start-stub.sh');
+  writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
+  for (const desired of ['off', 'unset']) {
+    writeDaemonState(root, desired, 'none');
+    const out = spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`], { env: cleanEnv({ AGMSG_TEST_SESSION_DAEMON_START: stub }), encoding: 'utf8' });
+    assert.match(out.stdout, /sync mode is agmsgd but agmsgd is not running/, desired);
+  }
+  spawnSync('sleep', ['0.5']);
+  assert.equal(existsSync(marker), false, 'nothing was started');
+});
+
+test('session-start under agmsgd mode does not call a state it cannot read down, and starts nothing for it', (t) => {
+  const root = install(t, 'agmsgd');
+  writeDaemonState(root, 'on', 'none');
+  const marker = path.join(root, 'started');
+  const stub = path.join(root, 'start-stub.sh');
+  writeFileSync(stub, `#!/bin/sh\n: > "${marker}"\n`, { mode: 0o755 });
+  const out = spawnSync('bash', ['-c', `. "${root}/scripts/lib/sync-autostart.sh"; agmsg_sync_autostart "${root}/scripts/remote.sh" alpha`],
+    { env: cleanEnv({ AGMSG_TEST_SESSION_DAEMON_START: stub, AGMSG_TEST_SESSION_DAEMON_HEALTH: 'unchecked' }), encoding: 'utf8' });
+  assert.doesNotMatch(out.stdout, /being started|not running/);
+  spawnSync('sleep', ['0.5']);
+  assert.equal(existsSync(marker), false, 'nothing was started');
+});
+
+test('a hand-over whose record cannot be written changes nothing', (t) => {
+  const root = install(t, 'agmsgd');
+  const child = fakeEngine(root, t);
+  writeFileSync(path.join(root, 'run', 'sync-handover'), 'not a directory\n');
+  const result = handover(root, { AGMSG_SYSTEMCTL: fakeSystemctl(root) });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /did not (begin|stop the engine).*nothing/);
+  assert.doesNotThrow(() => process.kill(child.pid, 0), 'the engine keeps serving');
+  assert.equal(existsSync(path.join(root, 'disabled')), false, 'the launcher was not touched');
+});
+
+test('a retry keeps the first recorded launcher state', (t) => {
+  const root = install(t, 'agmsgd');
+  const env = { AGMSG_SYSTEMCTL: fakeSystemctl(root) };
+  assert.equal(handover(root, env).status, 0);
+  const first = JSON.parse(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8')).launchers;
+  assert.equal(first[0].enabled, 'yes');
+  assert.equal(handover(root, env).status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8')).launchers, first);
+});
+
+test('after going back to standalone and restoring the launcher, the next hand-over records the unit as it is then', (t) => {
+  const root = install(t, 'agmsgd');
+  const sysctl = path.join(root, 'fake-systemctl');
+  // enabled/active tracked separately, like a real unit: disable --now clears both,
+  // enable --now sets both, stop clears active only.
+  writeFileSync(sysctl, `#!/bin/sh
+case "$*" in
+  *show*) printf 'LoadState=loaded\\nActiveState=inactive\\nSubState=dead\\nMainPID=0\\n' ;;
+  *is-enabled*) [ -f "${root}/off-enabled" ] && exit 1; exit 0 ;;
+  *is-active*) [ -f "${root}/off-active" ] && exit 1; exit 0 ;;
+  *disable*) : > "${root}/off-enabled"; : > "${root}/off-active"; exit 0 ;;
+  *enable*) rm -f "${root}/off-enabled" "${root}/off-active"; exit 0 ;;
+  *" stop "*) : > "${root}/off-active"; exit 0 ;;
+esac
+`);
+  chmodSync(sysctl, 0o755);
+  const env = { AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: sysctl };
+  const sync = (...args) => spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', ...args], { env: cleanEnv(env), encoding: 'utf8' });
+  const unit = 'agmsg-remote-sync-alpha.service';
+  const record = () => JSON.parse(readFileSync(path.join(root, 'run', 'sync-handover', 'alpha.json'), 'utf8'));
+  assert.equal(handover(root, env).status, 0);
+  assert.deepEqual(record().launchers, [{ unit, enabled: 'yes', active: 'yes' }]);
+  const back = sync('mode', 'standalone');
+  assert.match(back.stdout, new RegExp(`enable --now ${unit}`));
+  assert.equal(record().state, 'reverted');
+  assert.equal(statSync(path.join(root, 'run', 'sync-handover', 'alpha.json')).mode & 0o777, 0o600);
+  // the printed restore, then the unit is stopped (still enabled)
+  assert.equal(spawnSync(sysctl, ['--user', 'enable', '--now', unit]).status, 0);
+  assert.equal(spawnSync(sysctl, ['--user', 'stop', unit]).status, 0);
+  assert.equal(sync('mode', 'agmsgd').status, 0);
+  assert.deepEqual(record().launchers, [{ unit, enabled: 'yes', active: 'no' }]);
+  assert.equal(record().state, 'done');
+  assert.match(sync('mode', 'standalone').stdout, new RegExp(`enable --now ${unit}`));
+});
+
+test('a record that cannot be marked reverted is named with the way to retry, and the switch to standalone stands', (t) => {
+  const root = install(t, 'agmsgd');
+  const env = { AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: fakeSystemctl(root) };
+  assert.equal(handover(root, env).status, 0);
+  const dir = path.join(root, 'run', 'sync-handover');
+  chmodSync(dir, 0o500);
+  const back = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'mode', 'standalone'], { env: cleanEnv(env), encoding: 'utf8' });
+  chmodSync(dir, 0o700);
+  assert.notEqual(back.status, 0);
+  assert.match(back.stdout, /Sync mode: standalone/);
+  assert.equal(readFileSync(path.join(root, 'run', 'sync-mode'), 'utf8'), 'standalone\n');
+  assert.match(back.stderr, /alpha\.json could not be marked reverted/);
+  assert.match(back.stderr, /remote\.sh sync mode standalone/);
+  assert.equal(JSON.parse(readFileSync(path.join(dir, 'alpha.json'), 'utf8')).state, 'done');
+});
+
+test('sync handover in standalone mode is refused before anything is stopped', (t) => {
+  const root = install(t, 'standalone');
+  const child = fakeEngine(root, t);
+  const result = spawnSync('bash', [path.join(root, 'scripts', 'remote.sh'), 'sync', 'handover', '--team', 'alpha'], { env: cleanEnv({ AGMSG_TEST_DAEMON_HEALTH: 'ready', AGMSG_SYSTEMCTL: fakeSystemctl(root) }), encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /refused in standalone mode; nothing was stopped/);
+  assert.doesNotThrow(() => process.kill(child.pid, 0));
+});
+
+test('the installer picks the sync mode: agmsgd for a new install with nothing connected, standalone for an existing one, nothing for an update with nothing connected, and it says which', (t) => {
+  const source = readFileSync(path.join(REPO, 'install.sh'), 'utf8');
+  const start = source.indexOf('agmsg_install_pin_sync_mode() {');
+  const body = source.slice(start, source.indexOf('\n}\n', start) + 3);
+  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" update\n\s+agmsg_install_restart_daemon/.test(source), 'called on the --update path');
+  assert.ok(/agmsg_install_pin_sync_mode "\$SKILL_DIR" fresh\n\n# --- Done ---/.test(source), 'called on the fresh path');
+  const home = mkdtempSync(path.join(tmpdir(), 'agmsg-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const pin = (dir, kind, homeDir = home) => spawnSync('bash', ['-c', `${body}\nagmsg_install_pin_sync_mode "$1" "$2"`, 'bash', dir, kind], { env: cleanEnv({ HOME: homeDir, CODEX_HOME: path.join(homeDir, '.codex') }), encoding: 'utf8' });
+  const modeOf = (dir) => { try { return readFileSync(path.join(dir, 'run', 'sync-mode'), 'utf8').trim(); } catch { return null; } };
+  const bare = () => { const d = mkdtempSync(path.join(tmpdir(), 'agmsg-bare-')); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
+
+  // new install, nothing connected -> agmsgd, said
+  let dir = bare();
+  let out = pin(dir, 'fresh');
+  assert.equal(modeOf(dir), 'agmsgd');
+  assert.match(out.stdout, /sync mode: agmsgd \(new install/);
+  // a team that is joined locally but not connected to a server does not count as connected
+  dir = bare();
+  mkdirSync(path.join(dir, 'teams', 'local'), { recursive: true });
+  writeFileSync(path.join(dir, 'teams', 'local', 'config.json'), JSON.stringify({ name: 'local', remote_binding: { connected_at: null } }));
+  pin(dir, 'fresh');
+  assert.equal(modeOf(dir), 'agmsgd');
+  // existing install (a connected team; no engine is running in this test, like after a reboot) -> standalone
+  dir = install(t, null);
+  out = pin(dir, 'fresh');
+  assert.equal(modeOf(dir), 'standalone');
+  assert.match(out.stdout, /sync mode: standalone \(this install already syncs a team/);
+  dir = install(t, null);
+  pin(dir, 'update');
+  assert.equal(modeOf(dir), 'standalone');
+  // one of our systemd units alone also marks an existing install
+  const unitHome = mkdtempSync(path.join(tmpdir(), 'agmsg-unithome-'));
+  t.after(() => rmSync(unitHome, { recursive: true, force: true }));
+  mkdirSync(path.join(unitHome, '.config', 'systemd', 'user'), { recursive: true });
+  writeFileSync(path.join(unitHome, '.config', 'systemd', 'user', 'agmsg-remote-sync-alpha.service'), '[Service]\n');
+  dir = bare();
+  pin(dir, 'fresh', unitHome);
+  assert.equal(modeOf(dir), 'standalone');
+  // an update with nothing connected writes nothing and says so
+  dir = bare();
+  out = pin(dir, 'update');
+  assert.equal(modeOf(dir), null);
+  assert.match(out.stdout, /sync mode: not set/);
+  // an existing choice is kept, whatever it is
+  dir = install(t, 'agmsgd');
+  out = pin(dir, 'update');
+  assert.equal(modeOf(dir), 'agmsgd');
+  assert.match(out.stdout, /sync mode: agmsgd \(kept as it was\)/);
+});

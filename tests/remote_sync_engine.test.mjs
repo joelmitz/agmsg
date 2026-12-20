@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { before, after, beforeEach } from "node:test";
 import { fileURLToPath } from "node:url";
-import { readNativeAgeIdentity } from "../scripts/internal/sync-cipher.mjs";
+import { readNativeAgeIdentity, sealRosterSnapshot } from "../scripts/internal/sync-cipher.mjs";
 import {
   ageSnapshotDigest,
   activateKeyRotations,
@@ -55,6 +55,7 @@ import {
   pullBootstrap,
   parseStrictJsonl,
   readStateCycle,
+  unlistedReadMembers,
   localMemberIds,
   rosterSequencesFor,
   readStateUpdateBatches,
@@ -72,6 +73,7 @@ import {
   validateConfiguredAgeIdentities,
   validateCapabilities,
   validateErrorBinding,
+  writeRosterSnapshot,
   errorCode,
   validateMembers,
   validateReadStatePage,
@@ -80,6 +82,7 @@ import {
   validateResyncStatus,
   verifyAgeSnapshot,
   verifyAgeHandoff,
+  EXIT_SYNC_CONFIG_MISSING,
 } from "../scripts/internal/remote-sync.mjs";
 
 // #2093: on the Windows driver-input leg this file has twice ended in the middle
@@ -299,6 +302,205 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     if (saved.trust === undefined) delete process.env.AGMSG_SYNC_TRUST_DIR;
     else process.env.AGMSG_SYNC_TRUST_DIR = saved.trust;
     await rm(root, { recursive: true });
+  }
+});
+
+test("connect writes the first roster snapshot only when the server lists the feature", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-roster-snapshot-write-"));
+  const previous = process.env.AGMSG_SYNC_CONNECTION_DIR;
+  const previousStorage = process.env.AGMSG_SYNC_STORAGE_DIR;
+  process.env.AGMSG_SYNC_CONNECTION_DIR = root;
+  process.env.AGMSG_SYNC_STORAGE_DIR = join(root, "store");
+  const teamDir = join(root, "teams", "demo");
+  // capabilities.current_seq in the binding is the STALE, connect-time value
+  // (deliberately different from what a fresh GET answers below) -- the fix
+  // must read current_seq fresh, immediately before the roster, not trust
+  // this stored copy.
+  const bindingFor = (features) => ({
+    name: "demo",
+    agents: {
+      bob: { member_id: "018f3f7e-0000-7000-8000-000000000002" },
+      alice: { member_id: "018f3f7e-0000-7000-8000-000000000001" },
+    },
+    remote_binding: {
+      endpoint: "https://sync.example.test",
+      server_instance_id: config.server_instance_id,
+      remote_team_id: config.remote_team_id, protocol_version: 1,
+      capabilities: { write_allowed_ciphers: ["none"], features, current_seq: "1" },
+      cipher_profile: "none", connected_at: "2026-07-29T00:00:00Z", disconnected_at: null,
+    },
+  });
+  try {
+    await mkdir(teamDir, { recursive: true });
+
+    await writeFile(join(teamDir, "config.json"),
+      `${JSON.stringify(bindingFor([]))}\n`, authorityFileOptions);
+    const skipped = await writeRosterSnapshot({ team: "demo" }, {
+      requestCall: async () => ({ features: [], current_seq: "5" }),
+    });
+    assert.equal(skipped.type, "roster_snapshot_skipped");
+
+    await writeFile(join(teamDir, "config.json"),
+      `${JSON.stringify(bindingFor(["roster-snapshot"]))}\n`, authorityFileOptions);
+    // The fresh GET answers current_seq "5" -- different from the stale "1"
+    // in the binding above -- so a written sequence of "5" proves the fix
+    // reads live, not stored, capabilities.
+    let sentBody;
+    const requestCall = async (_cfg, path, init) => {
+      if (path === "/v1/capabilities") return { features: ["roster-snapshot"], current_seq: "5" };
+      sentBody = JSON.parse(init.body);
+      return { sequence: sentBody.sequence, epoch: sentBody.epoch };
+    };
+    const result = await writeRosterSnapshot({ team: "demo" }, { requestCall });
+    assert.equal(sentBody.sequence, "5");
+    assert.equal(sentBody.epoch, 0);
+    const opened = JSON.parse(Buffer.from(sentBody.blob, "base64").toString("utf8"));
+    assert.equal(opened.v, 1);
+    assert.equal(opened.cipher, "none");
+    const projection = JSON.parse(Buffer.from(opened.blob, "base64").toString("utf8"));
+    assert.deepEqual(projection, {
+      kind: "roster_snapshot", epoch: "0", sequence: "5",
+      members: [
+        { member_id: "018f3f7e-0000-7000-8000-000000000001", name: "alice" },
+        { member_id: "018f3f7e-0000-7000-8000-000000000002", name: "bob" },
+      ],
+    });
+    assert.deepEqual(result, { type: "roster_snapshot_written", sequence: "5", epoch: 0 });
+
+    // A genuinely fresh team (current_seq "0") and a missing/malformed
+    // current_seq are different things. The former must still write; the
+    // latter must refuse rather than silently become "0" and write a
+    // snapshot whose "as of" claim does not match what the server actually
+    // holds.
+    let freshSentBody;
+    const freshRequestCall = async (_cfg, path, init) => {
+      if (path === "/v1/capabilities") return { features: ["roster-snapshot"], current_seq: "0" };
+      freshSentBody = JSON.parse(init.body);
+      return { sequence: freshSentBody.sequence, epoch: freshSentBody.epoch };
+    };
+    const freshResult = await writeRosterSnapshot({ team: "demo" }, { requestCall: freshRequestCall });
+    assert.equal(freshSentBody.sequence, "0");
+    assert.deepEqual(freshResult, { type: "roster_snapshot_written", sequence: "0", epoch: 0 });
+
+    for (const badSeq of [undefined, null, "", "not-a-number", "-1"]) {
+      await assert.rejects(writeRosterSnapshot({ team: "demo" }, {
+        requestCall: async (_cfg, path) => path === "/v1/capabilities" ?
+          { features: ["roster-snapshot"], current_seq: badSeq } :
+          (() => { throw new Error("must not POST on an invalid current_seq"); })(),
+      }), /current_seq is not a canonical sequence/u);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = previous;
+    if (previousStorage === undefined) delete process.env.AGMSG_SYNC_STORAGE_DIR;
+    else process.env.AGMSG_SYNC_STORAGE_DIR = previousStorage;
+    // Deliberately not rm(root, {recursive: true}) here: this scratch
+    // directory is left in place rather than deleted by a variable path.
+  }
+});
+
+// This is the one test in this file that seals through the REAL age binary
+// (sealRosterSnapshot -> sealEnvelope -> age-v1 -> an actual recipient
+// encryption, not a stubbed --version probe like the AGMSG_AGE_BIN fixtures
+// elsewhere here), so unlike the rest of the age-v1 coverage it is not
+// runnable on a shard that has no age on PATH and sets no AGMSG_AGE_BIN.
+function realAgeAvailable() {
+  const age = process.env.AGMSG_AGE_BIN || "age";
+  return spawnSync(age, ["--version"], { stdio: "ignore" }).error?.code !== "ENOENT";
+}
+
+test("a fresh age-v1 connect (current_seq 0) still writes a roster snapshot", async (t) => {
+  if (!realAgeAvailable()) {
+    t.skip("age is not on PATH and AGMSG_AGE_BIN is not set");
+    return;
+  }
+  // current_seq "0" (no message has ever been sent) is exactly the case that
+  // broke: the initial epoch's effective_from_seq is "1", so looking up the
+  // epoch effective AT sequence "0" (currentAgeEpoch's own target) finds no
+  // candidate. A roster snapshot has to seal under the epoch that is current
+  // for whatever comes NEXT, which is well-defined even here.
+  const root = await mkdtemp(join(tmpdir(), "agmsg-roster-snapshot-fresh-age-"));
+  const saved = {
+    connection: process.env.AGMSG_SYNC_CONNECTION_DIR,
+    storage: process.env.AGMSG_SYNC_STORAGE_DIR,
+    trust: process.env.AGMSG_SYNC_TRUST_DIR,
+  };
+  const keyId = "epoch-initial";
+  const recipient = "age1mmqjrejftea4f6xh47lhpc0jn4vw0yuhz349sw2e3sfl22k5gcjsv6xcvp";
+  const initial = {
+    profile: "age-v1",
+    server_instance_id: config.server_instance_id,
+    team_id: config.remote_team_id,
+    epoch_revision: "0",
+    writer_generation: "0",
+    authorized_writers: [keyId],
+    previous_snapshot_sha256: null,
+    history: [{ epoch_revision: "0", effective_from_seq: "1", cipher: "age-v1",
+      key_id: keyId, recipients: [recipient] }],
+  };
+  const freshConfig = {
+    ...config,
+    server_url: "https://sync.example.test",
+    cipher_profile: "age-v1",
+    local_security_history: [{ local_security_revision: "0", effective_from_seq: "1",
+      minimum_security_mode: "e2ee-required" }],
+    age_v1: {
+      epoch_snapshots: [initial],
+      checkpoint: { epoch_revision: "0", writer_generation: "0",
+        snapshot_sha256: ageSnapshotDigest(initial), confirmed_at: "2026-07-29T00:00:00Z" },
+      identity_files: {},
+      age_version: "v1.3.1",
+    },
+  };
+  try {
+    process.env.AGMSG_SYNC_CONNECTION_DIR = root;
+    process.env.AGMSG_SYNC_STORAGE_DIR = join(root, "store");
+    process.env.AGMSG_SYNC_TRUST_DIR = join(root, "trust");
+    const teamDir = join(root, "teams", "demo");
+    await mkdir(teamDir, { recursive: true });
+    await mkdir(join(root, "store", "remote-sync"), { recursive: true });
+    await mkdir(join(root, "trust"), { recursive: true });
+    await writeFile(join(teamDir, "config.json"), `${JSON.stringify({
+      name: "demo",
+      agents: { alice: { member_id: "018f3f7e-0000-7000-8000-000000000001" } },
+      remote_binding: { endpoint: "https://sync.example.test",
+        server_instance_id: config.server_instance_id,
+        remote_team_id: config.remote_team_id, protocol_version: 1,
+        capabilities: { write_allowed_ciphers: ["age-v1"] },
+        cipher_profile: "age-v1", connected_at: "2026-07-29T00:00:00Z", disconnected_at: null },
+    })}\n`, authorityFileOptions);
+    await writeFile(join(teamDir, "roster.jsonl"), "");
+    await writeFile(join(root, "store", "remote-sync", "demo.json"), JSON.stringify(freshConfig),
+      authorityFileOptions);
+    await writeFile(join(root, "trust",
+      `age-v1-${config.server_instance_id}-${config.remote_team_id}-v1.json`),
+      `${JSON.stringify({ format_version: 1, profile: "age-v1",
+        server_instance_id: config.server_instance_id, team_id: config.remote_team_id,
+        protocol_version: 1, epoch_revision: "0",
+        snapshot_sha256: ageSnapshotDigest(initial), writer_generation: "0",
+        confirmation: { method: "operator-live", confirmed_at: "2026-07-29T00:00:00Z" } })}\n`,
+      { mode: 0o600 });
+    let sentBody;
+    const result = await writeRosterSnapshot({ team: "demo" }, {
+      requestCall: async (_cfg, path, init) => {
+        if (path === "/v1/capabilities") return { features: ["roster-snapshot"], current_seq: "0" };
+        sentBody = JSON.parse(init.body);
+        return { sequence: sentBody.sequence, epoch: sentBody.epoch };
+      },
+    });
+    assert.deepEqual(result, { type: "roster_snapshot_written", sequence: "0", epoch: 0 });
+    const opened = JSON.parse(Buffer.from(sentBody.blob, "base64").toString("utf8"));
+    assert.equal(opened.cipher, "age-v1");
+    assert.equal(opened.key_id, keyId);
+  } finally {
+    if (saved.connection === undefined) delete process.env.AGMSG_SYNC_CONNECTION_DIR;
+    else process.env.AGMSG_SYNC_CONNECTION_DIR = saved.connection;
+    if (saved.storage === undefined) delete process.env.AGMSG_SYNC_STORAGE_DIR;
+    else process.env.AGMSG_SYNC_STORAGE_DIR = saved.storage;
+    if (saved.trust === undefined) delete process.env.AGMSG_SYNC_TRUST_DIR;
+    else process.env.AGMSG_SYNC_TRUST_DIR = saved.trust;
+    // Deliberately not rm(root, {recursive: true}) here: this scratch
+    // directory is left in place rather than deleted by a variable path.
   }
 });
 
@@ -879,6 +1081,10 @@ test("an age-selected binding never synthesizes a plaintext config", async () =>
     try {
       await assert.rejects(loadConfig("demo"),
         /selected age-v1.*authenticated sync configuration is missing/u);
+      // The engine says "waiting for unlock" to a supervisor by its exit status, which
+      // is chosen from this error's code.
+      await assert.rejects(loadConfig("demo"), (error) => error.code === "sync-config-missing");
+      assert.equal(EXIT_SYNC_CONFIG_MISSING, 12);
       await mkdir(join(root, "db", "remote-sync"), { recursive: true });
       await writeFile(join(root, "db", "remote-sync", "demo.json"),
         `${JSON.stringify({
@@ -1729,6 +1935,137 @@ const threeMembers = [
   { member_id: "018f3f7e-0000-7000-8000-000000000030", name: "masa-grok" },
 ];
 
+// A member who joined after the team was registered has no row in the
+// server's members table, so /v1/members never lists it. Before this, its read
+// marks never left its machine and never arrived on another one.
+const lateJoinerHarness = ({ features, serverMembers, localNames, left = [], pageItems }) => {
+  const seen = { contexts: [], bodies: [], applied: [] };
+  const capabilities = {
+    protocol_version: 1, server_instance_id: config.server_instance_id,
+    team_id: config.remote_team_id, min_available_seq: "0", current_seq: "3",
+    next_sequence_boundary: "4", accepted_envelope_versions: [1],
+    write_allowed_ciphers: ["none"], policy_revision: "0", effective_from_seq: "1",
+    max_blob_bytes: "1048576", policy_history: [{ policy_revision: "0",
+      effective_from_seq: "1", accepted_envelope_versions: [1], write_allowed_ciphers: ["none"] }],
+    ...(features ? { features } : {}),
+  };
+  const harness = {
+    driverCall: async (operation, _config, input) => {
+      if (operation === "capabilities") return [{ type: "sync_driver_capabilities",
+        capabilities: ["stage1-sync", "stage2-read-state"] }];
+      if (operation === "read-prepare") {
+        seen.contexts.push(input[0]);
+        return input[0].members.map((member) => ({
+          type: "sync_read_frontier", member_id: member.member_id, server_seq: "2" }));
+      }
+      if (operation === "read-apply") {
+        seen.applied.push(input);
+        return [{ type: "sync_read_apply_result", min_available_seq: "0", member_count: 0 }];
+      }
+      throw new Error(`unexpected driver operation ${operation}`);
+    },
+    requestCall: async (_config, path, options) => {
+      if (path === "/v1/capabilities") return capabilities;
+      if (path === "/v1/members") return { protocol_version: 1,
+        server_instance_id: config.server_instance_id, team_id: config.remote_team_id,
+        min_available_seq: "0", members_revision: "0",
+        members: serverMembers.map((member) => ({ ...member, registrations: [] })) };
+      seen.bodies.push(JSON.parse(options.body));
+      return { protocol_version: 1, server_instance_id: config.server_instance_id,
+        team_id: config.remote_team_id, min_available_seq: "0", current_seq: "3",
+        items: pageItems, next_page_after: null, has_more: false };
+    },
+    eventCall: async () => {},
+    localAgentsCall: async () => Object.values(localNames),
+    localMemberIdsCall: async () => ({
+      ids: new Set(Object.keys(localNames)),
+      left: new Set(left),
+      names: new Map(Object.entries(localNames)),
+    }),
+  };
+  return { harness, seen };
+};
+
+const xena = { member_id: "018f3f7e-0000-7000-8000-0000000000a1", name: "xena" };
+const yuri = { member_id: "018f3f7e-0000-7000-8000-0000000000b2", name: "yuri" };
+const zack = { member_id: "018f3f7e-0000-7000-8000-0000000000c3", name: "zack" };
+
+test("read-state carries a member who joined after registration when the server offers it", async () => {
+  const { harness, seen } = lateJoinerHarness({
+    features: ["roster-snapshot", "unlisted-member-read-state"],
+    serverMembers: [xena],
+    localNames: { [xena.member_id]: "xena", [yuri.member_id]: "yuri" },
+    // zack joined on another machine and is not on this one yet.
+    pageItems: [
+      { kind: "frontier", member_id: xena.member_id, server_seq: "2" },
+      { kind: "frontier", member_id: yuri.member_id, server_seq: "2" },
+      { kind: "frontier", member_id: zack.member_id, server_seq: "3" },
+      { kind: "exact", member_id: zack.member_id, wire_id: "750e8400-e29b-41d4-a716-446655440002" },
+    ],
+  });
+  await readStateCycle(config, 100, harness);
+  // yuri is prepared and pushed beside the listed member...
+  assert.deepEqual(seen.contexts[0].members, [xena, yuri]);
+  assert.equal(seen.bodies[0].include_unlisted_members, true);
+  assert.deepEqual(seen.bodies[0].updates.map((update) => update.member_id),
+    [xena.member_id, yuri.member_id]);
+  // ...and yuri's frontier coming back is applied here.
+  const applied = seen.applied.flat();
+  assert.ok(applied.some((record) => record.type === "sync_read_frontier" &&
+    record.member_id === yuri.member_id));
+  // A late joiner this machine has not materialised is left for a later cycle,
+  // not handed to the driver (which would refuse the whole page).
+  assert.equal(applied.some((record) => record.member_id === zack.member_id), false);
+});
+
+test("read-state against a server without unlisted-member-read-state is unchanged", async () => {
+  for (const features of [undefined, ["roster-snapshot"]]) {
+    const { harness, seen } = lateJoinerHarness({
+      features,
+      serverMembers: [xena],
+      localNames: { [xena.member_id]: "xena", [yuri.member_id]: "yuri" },
+      pageItems: [{ kind: "frontier", member_id: xena.member_id, server_seq: "2" }],
+    });
+    await readStateCycle(config, 100, harness);
+    assert.deepEqual(seen.contexts[0].members, [xena]);
+    // The field is never sent: an older server refuses unknown fields.
+    assert.equal("include_unlisted_members" in seen.bodies[0], false);
+    assert.deepEqual(seen.bodies[0].updates.map((update) => update.member_id), [xena.member_id]);
+  }
+});
+
+test("read-state does not carry a member who left", async () => {
+  const { harness, seen } = lateJoinerHarness({
+    features: ["unlisted-member-read-state"],
+    serverMembers: [xena],
+    localNames: { [xena.member_id]: "xena", [yuri.member_id]: "yuri" },
+    left: [yuri.member_id],
+    pageItems: [{ kind: "frontier", member_id: xena.member_id, server_seq: "2" }],
+  });
+  await readStateCycle(config, 100, harness);
+  assert.deepEqual(seen.contexts[0].members, [xena]);
+});
+
+test("read-state still refuses a stream that omits a listed member", async () => {
+  const { harness } = lateJoinerHarness({
+    features: ["unlisted-member-read-state"],
+    serverMembers: [xena],
+    localNames: { [xena.member_id]: "xena", [yuri.member_id]: "yuri" },
+    pageItems: [{ kind: "frontier", member_id: yuri.member_id, server_seq: "2" }],
+  });
+  await assert.rejects(readStateCycle(config, 100, harness), /omitted a member frontier/u);
+});
+
+test("unlistedReadMembers: sorted, listed and left excluded, invalid ids dropped", () => {
+  const known = { left: new Set([zack.member_id]), names: new Map([
+    [yuri.member_id, "yuri"], [xena.member_id, "xena"], [zack.member_id, "zack"], ["not-a-uuid", "bad"],
+    ["018f3f7e-0000-7000-8000-0000000000a0", "abe"]]) };
+  assert.deepEqual(unlistedReadMembers({ features: ["unlisted-member-read-state"] }, [xena], known),
+    [{ member_id: "018f3f7e-0000-7000-8000-0000000000a0", name: "abe" }, yuri]);
+  assert.deepEqual(unlistedReadMembers({ features: [] }, [xena], known), []);
+  assert.deepEqual(unlistedReadMembers({ features: ["unlisted-member-read-state"] }, [xena], null), []);
+});
+
 test("read-state names the members the local roster has not materialised", async () => {
   const events = [];
   await readStateCycle(config, 100, readStateHarness(threeMembers, [], events));
@@ -1968,6 +2305,47 @@ test("headerless non-JSON intermediary failures remain retryable", async () => {
   }
 });
 
+test("a 404 with no protocol header names the address instead of a protocol mismatch (ALB fixed response)", async () => {
+  // agmsg cloud's api/sync host split: an ALB fixed response for an unknown path
+  // answers JSON 404 but, being fixed at the load balancer, cannot set a
+  // per-route header. That must read as "this address does not serve this
+  // route", not as a server speaking a different protocol back.
+  const previousResponseStub = responseStub;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async () =>
+        new Response(JSON.stringify({ protocol_version: 1, error: { code: "not_found" } }), { status: 404 });
+      await assert.rejects(request({ ...config, credential_id: credentialId,
+        server_url: "https://sync.example" }, "/v1/messages"),
+      (error) => {
+        assert.equal(error.notFoundNoProtocol, true);
+        assert.equal(error.status, 404);
+        assert.match(error.message, /does not serve this route/);
+        assert.match(error.message, /\/v1\/messages/);
+        return true;
+      });
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
+test("a 404 that does carry a protocol header, with the wrong value, stays a real mismatch", async () => {
+  const previousResponseStub = responseStub;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async () =>
+        new Response(JSON.stringify({ error: { code: "not_found" } }),
+          { status: 404, headers: { "Agmsg-Protocol-Version": "999" } });
+      await assert.rejects(request({ ...config, credential_id: credentialId,
+        server_url: "https://sync.example" }, "/v1/messages"),
+      (error) => /protocol version mismatch/u.test(error.message));
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
 test("request callers cannot override the binding headers, and it sends no Authorization", async () => {
   const previousResponseStub = responseStub;
   let captured;
@@ -2020,14 +2398,58 @@ test("send collapses an out-of-shape server error code in the message, keeping c
       });
       await assert.rejects(request({ ...config, server_url: "https://sync.example" }, "/v1/messages"),
         (error) => error.message === "HTTP 404 not-found" && error.code === "not-found");
-      // The hosted edge's snake_case bridge code: collapsed in the raw-sink
-      // message, preserved on error.code for the event readers (the split the
+      // The protocol has snake_case codes too (over_capacity, not_found). The
+      // line shows any code of lowercase letters, digits, '-' and '_' as given;
+      // error.code keeps the server's value either way (the split the
       // push.oversized detail test pins from the other side).
       responseStub = async () => new Response(JSON.stringify({ error: "payload_too_large" }), {
         status: 413, headers: { "Agmsg-Protocol-Version": "1" },
       });
       await assert.rejects(request({ ...config, server_url: "https://sync.example" }, "/v1/messages"),
-        (error) => error.message === "HTTP 413 unknown-error" && error.code === "payload_too_large");
+        (error) => error.message === "HTTP 413 payload_too_large" && error.code === "payload_too_large");
+      assert.equal(await (async () => {
+        responseStub = async () => new Response(JSON.stringify({ error: { code: "over_capacity", message: "Limit reached." } }), {
+          status: 413, headers: { "Agmsg-Protocol-Version": "1" },
+        });
+        try { await request({ ...config, server_url: "https://sync.example" }, "/v1/messages"); }
+        catch (error) { return error.message; }
+        return "no error";
+      })(), "HTTP 413 over_capacity Limit reached.");
+      // Outside that charset (uppercase, leading digit or underscore, a space,
+      // more than 64 characters) a code still collapses.
+      for (const odd of ["Over_Capacity", "_x", "1x", "a b", "a".repeat(65)]) {
+        responseStub = async () => new Response(JSON.stringify({ error: { code: odd } }), {
+          status: 400, headers: { "Agmsg-Protocol-Version": "1" },
+        });
+        await assert.rejects(request({ ...config, server_url: "https://sync.example" }, "/v1/messages"),
+          (error) => error.message === "HTTP 400 unknown-error" && error.code === odd);
+      }
+      // The server's own explanation follows the code. It is server text: one
+      // line, no control or escape bytes, at most 500 characters, nothing added.
+      const messageOf = async (status, body) => {
+        responseStub = async () => new Response(JSON.stringify(body), {
+          status, headers: { "Agmsg-Protocol-Version": "1" },
+        });
+        try { await request({ ...config, server_url: "https://sync.example" }, "/v1/messages"); }
+        catch (error) { return error.message; }
+        return "no error";
+      };
+      assert.equal(
+        await messageOf(413, { error: { code: "over-capacity", message: "The team holds 100 of 100 messages. Nothing was stored. Remove old messages or raise the limit." } }),
+        "HTTP 413 over-capacity The team holds 100 of 100 messages. Nothing was stored. Remove old messages or raise the limit.");
+      // No message, or not a string: today's line, unchanged.
+      assert.equal(await messageOf(404, { error: { code: "not-found" } }), "HTTP 404 not-found");
+      assert.equal(await messageOf(404, { error: { code: "not-found", message: 7 } }), "HTTP 404 not-found");
+      assert.equal(await messageOf(400, { error: "payload_too_large" }), "HTTP 400 payload_too_large");
+      // Control and escape bytes, line breaks and long text are cleaned.
+      const dirty = await messageOf(400, { error: { code: "bad-request",
+        message: "first\u001b[2Jline\nsecond\u0007\u001b]0;title\u0007 third\r\n\t\u0000end" } });
+      assert.equal(dirty, "HTTP 400 bad-request firstline second third end");
+      assert.doesNotMatch(dirty, /[\u0000-\u001f\u007f]/);
+      const long = await messageOf(400, { error: { code: "bad-request", message: "x".repeat(900) } });
+      assert.equal(long, `HTTP 400 bad-request ${"x".repeat(500)}`);
+      // A message with nothing printable left adds nothing.
+      assert.equal(await messageOf(400, { error: { code: "bad-request", message: "\u001b[2J\n\t" } }), "HTTP 400 bad-request");
     });
   } finally {
     responseStub = previousResponseStub;
@@ -3475,6 +3897,98 @@ test("health still refuses a 200 that names a different protocol version (#814)"
   });
 });
 
+test("health reads a 404 with no protocol header as a refused address", async () => {
+  // A team bound by an agmsg 1.9 cloud address (sync host + /t/<secret>) gets exactly this from the
+  // 1.10 sync host: the balancer's JSON 404, no protocol header. It is a refusal (status 404, not
+  // retried), so the engine records it and status names reapprove; "protocol version mismatch"
+  // named nothing the user could do.
+  const previousResponseStub = responseStub;
+  await withConnectedCredential(async (root) => {
+    await writeConnectedTeam(root, { capabilities: { write_allowed_ciphers: ["none"] } });
+    responseStub = async () =>
+      new Response(JSON.stringify({ error: { code: "not_found" } }),
+        { status: 404, headers: { "Content-Type": "application/json" } });
+    try {
+      await assert.rejects(
+        configure({ team: "demo", server: "https://sync.example",
+          "team-id": config.remote_team_id, "minimum-security": "plaintext-allowed" }),
+        (error) => {
+          assert.equal(error.status, 404, `got: ${error.message}`);
+          assert.notEqual(error.retryable, true);
+          assert.equal(isRefusal(error), true);
+          assert.match(error.message, /does not serve this route/);
+          return true;
+        });
+    } finally {
+      responseStub = previousResponseStub;
+    }
+  });
+});
+
+test("a 404 with no protocol header never prints the secret of a 1.9 cloud address", async () => {
+  const previousResponseStub = responseStub;
+  try {
+    await withConnectedCredential(async () => {
+      responseStub = async () =>
+        new Response(JSON.stringify({ error: { code: "not_found" } }), { status: 404 });
+      await assert.rejects(request({ ...config, credential_id: credentialId,
+        server_url: "https://sync.example/t/agsy_0000_secretsecret" }, "/v1/messages"),
+      (error) => {
+        assert.equal(error.notFoundNoProtocol, true);
+        assert.doesNotMatch(error.message, /secretsecret|agsy_/);
+        assert.match(error.message, /\/t\/<hidden>\/v1\/messages/);
+        return true;
+      });
+    });
+  } finally {
+    responseStub = previousResponseStub;
+  }
+});
+
+test("configure follows the same team on the same server to a new address, and still refuses another team", async () => {
+  // A 1.9 agmsg cloud binding (sync host + /t/<secret>) approved again under 1.10 moves to the
+  // sync host's own address. Same server instance, same team: the stored config follows the
+  // address, as set-endpoint does. Before, disconnect + connect stopped here for good.
+  const previousResponseStub = responseStub;
+  await withConnectedCredential(async (root) => {
+    await writeConnectedTeam(root, { capabilities: { write_allowed_ciphers: ["none"] } });
+    const saved = process.env.AGMSG_SYNC_STORAGE_DIR;
+    process.env.AGMSG_SYNC_STORAGE_DIR = join(root, "store-move");
+    await mkdir(join(root, "store-move", "remote-sync"), { recursive: true, mode: 0o700 });
+    const writePrevious = (teamId) => writeFile(join(root, "store-move", "remote-sync", "demo.json"),
+      JSON.stringify({ format_version: 1, local_team: "demo", server_url: "https://sync.example/t/agsy_0000_old",
+        server_instance_id: config.server_instance_id, remote_team_id: teamId, protocol_version: 1,
+        cipher_profile: "none", local_security_history: [{ local_security_revision: "0",
+          effective_from_seq: "1", minimum_security_mode: "plaintext-allowed" }] }), { mode: 0o600 });
+    let calls = 0;
+    responseStub = async () => {
+      calls += 1;
+      if (calls % 2 === 1) {
+        return new Response(JSON.stringify({ status: "ok", database: "ok",
+          server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+        { status: 200, headers: { "Agmsg-Protocol-Version": "1" } });
+      }
+      // Past the guard: the capabilities read is the next step. Refused here so the test
+      // stops without a full server, and the refusal proves the guard let it through.
+      return new Response(JSON.stringify({ protocol_version: 1, error: { code: "unauthenticated" } }),
+        { status: 401, headers: { "Agmsg-Protocol-Version": "1" } });
+    };
+    const args = { team: "demo", server: "https://sync.example", "team-id": config.remote_team_id,
+      "minimum-security": "plaintext-allowed" };
+    try {
+      await writePrevious(config.remote_team_id);
+      await assert.rejects(configure(args), /unauthenticated/u, "the same team at a new address passes the guard");
+      await writePrevious("01890000-0000-7000-8000-000000000001");
+      await assert.rejects(configure(args), /configure cannot replace an existing binding/u,
+        "another team is still refused");
+    } finally {
+      responseStub = previousResponseStub;
+      if (saved === undefined) delete process.env.AGMSG_SYNC_STORAGE_DIR;
+      else process.env.AGMSG_SYNC_STORAGE_DIR = saved;
+    }
+  });
+});
+
 test("configured native identity must belong to its epoch recipient manifest", async () => {
   const root = await mkdtemp(join(tmpdir(), "agmsg-age-identity-"));
   const identity = join(root, "identity");
@@ -4442,6 +4956,355 @@ test("pull bootstrap dispatches a real mixed roster and message page", async () 
   assert.equal(result.age_v1_envelopes, 1);
 });
 
+test("pull bootstrap refuses an endpoint outside the allowlist before any request (#2111)", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  let snapshotCalled = false;
+  await assert.rejects(
+    pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://198.51.100.1/t/mocksecret" }, {
+      publicSnapshotCall: async () => { snapshotCalled = true; throw new Error("should not be called"); },
+    }),
+    /--endpoint must be https:\/\//,
+  );
+  assert.equal(snapshotCalled, false);
+});
+
+// validateEndpoint() refuses for several distinct reasons (control characters,
+// userinfo, an IPv6 zone index, an address outside the allowlist, ...), and
+// each one is a different sentence. A generic replacement message here would
+// make every one of those reasons read the same, so this drives a refusal
+// reason that is NOT "must start with https" and checks that reason, not just
+// any rejection, comes out of pullBootstrap.
+test("pull bootstrap passes through validateEndpoint's own refusal reason, not a generic one (#2114)", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  let snapshotCalled = false;
+  await assert.rejects(
+    pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://[fe80::1%eth0]:8787" }, {
+      publicSnapshotCall: async () => { snapshotCalled = true; throw new Error("should not be called"); },
+    }),
+    /zone index/,
+  );
+  assert.equal(snapshotCalled, false);
+});
+
+test("pull bootstrap still accepts a private-network (LAN/loopback-style) http endpoint", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const result = await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://192.168.1.50:8787" }, {
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: [],
+    }),
+    requestPublicCall: async () => ({ messages: [], next_after: "0", has_more: false }),
+    driverCall: async () => [{ type: "sync_apply_result", transport_cursor: "0", corrupt_count: 0 }],
+    eventCall: async () => {},
+  });
+  assert.equal(result.team_id, teamId);
+});
+
+function sealedRosterSnapshotBlob(teamId, epoch, seq, members) {
+  return sealRosterSnapshot({
+    teamId, epoch, sequence: seq, cipher: "none", maxBlobBytes: 1_048_576,
+    protocolVersion: 1, projection: { kind: "roster_snapshot", epoch, sequence: seq, members },
+  });
+}
+
+test("pull bootstrap seeds from a roster snapshot, then applies only mutations after its sequence", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const alice = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "5", [alice]);
+  const olderMutation = {
+    server_seq: "3", id: "20000000-0000-4000-8000-000000000001",
+    server_received_at: "2026-07-29T05:00:00.000000Z",
+    envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" },
+    projection: { kind: "member_joined", mutation_id: "018f3f7e-0000-7000-8000-000000000020",
+      member_id: "018f3f7e-0000-7000-8000-000000000011", name: "bob",
+      occurred_at: "2026-07-29T05:00:00.000000Z" },
+  };
+  const newerMutation = {
+    server_seq: "7", id: "20000000-0000-4000-8000-000000000002",
+    server_received_at: "2026-07-29T05:00:00.000000Z",
+    envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" },
+    projection: { kind: "member_joined", mutation_id: "018f3f7e-0000-7000-8000-000000000021",
+      member_id: "018f3f7e-0000-7000-8000-000000000012", name: "carol",
+      occurred_at: "2026-07-29T05:00:00.000000Z" },
+  };
+  const rosterInputs = [];
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_config, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "5", epoch: 0, blob };
+      return {
+        messages: [olderMutation, newerMutation].map(({ projection: _p, ...m }) => m),
+        next_after: "7", has_more: false,
+      };
+    },
+    evaluateCall: async (_config, _teamSnapshot, message) => ({
+      status: "importable",
+      projection: [olderMutation, newerMutation].find((entry) => entry.id === message.id).projection,
+    }),
+    driverCall: async () => [{ type: "sync_apply_result" }],
+    rosterDriverCall: async (operation, _config, input) => {
+      assert.equal(operation, "apply");
+      rosterInputs.push(input);
+      return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+    },
+    eventCall: async () => {},
+  });
+  // Call 1: the seed, from the snapshot alone.
+  assert.equal(rosterInputs.length, 2);
+  const seedCall = rosterInputs[0].filter((record) => record.type === "sync_pull_message");
+  assert.equal(seedCall.length, 1);
+  assert.equal(seedCall[0].projection.member_id, alice.member_id);
+  assert.equal(seedCall[0].server_seq, "5");
+  // Call 2: the page's roster mutations, with the one at-or-before sequence 5
+  // (bob, server_seq "3") skipped and the one after it (carol, "7") applied.
+  const pageCall = rosterInputs[1].filter((record) => record.type === "sync_pull_message");
+  assert.equal(pageCall.length, 1);
+  assert.equal(pageCall[0].projection.name, "carol");
+});
+
+test("pull bootstrap seeds from a roster snapshot even when retention has cut the mutation that is already in it", async () => {
+  // min_available_seq "6" is AFTER the snapshot's own sequence "5" -- the
+  // server has already dropped everything at or before 5, so a plain replay
+  // starting at min_available_seq could never see the roster state the
+  // snapshot captures. This is the case the feature exists for.
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const alice = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "5", [alice]);
+  const rosterInputs = [];
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "6", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_config, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: "5", epoch: 0, blob };
+      return { messages: [], next_after: "6", has_more: false };
+    },
+    evaluateCall: async () => { throw new Error("no message to evaluate in this test"); },
+    driverCall: async () => [{ type: "sync_apply_result" }],
+    rosterDriverCall: async (operation, _config, input) => {
+      rosterInputs.push(input);
+      return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+    },
+    eventCall: async () => {},
+  });
+  assert.equal(rosterInputs.length, 1);
+  const seedCall = rosterInputs[0].filter((record) => record.type === "sync_pull_message");
+  assert.equal(seedCall.length, 1);
+  assert.equal(seedCall[0].projection.member_id, alice.member_id);
+});
+
+test("pull bootstrap rejects rather than silently replaying when a listed roster snapshot cannot be read and retention has cut the history", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  await assert.rejects(pullBootstrap(
+    { team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        // Retention has moved past sequence 1, so a plain replay from here
+        // could never reconstruct the roster this snapshot would have --
+        // case (b): stop before writing anything.
+        min_available_seq: "10", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_config, path) => {
+        if (path === "/v1/roster-snapshot") throw new Error("HTTP 503 unavailable");
+        throw new Error("must not fetch messages before the snapshot read is resolved");
+      },
+      rosterDriverCall: async () => { throw new Error("must not seed on a failed read"); },
+      eventCall: async () => {},
+    },
+  ), /snapshot could not be read or verified.*retention has already cut.*Rerun: bash .*remote\.sh. pull --endpoint/su);
+});
+
+test("pull bootstrap rejects rather than silently replaying when a listed roster snapshot does not open and retention has cut the history", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  await assert.rejects(pullBootstrap(
+    { team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "10", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_config, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "5", epoch: 0, blob: "not-canonical-base64!!" };
+        throw new Error("must not fetch messages before the snapshot open is resolved");
+      },
+      rosterDriverCall: async () => { throw new Error("must not seed on a failed open"); },
+      eventCall: async () => {},
+    },
+  ), /snapshot could not be read or verified.*retention has already cut.*Rerun: bash .*remote\.sh. pull --endpoint/su);
+});
+
+test("pull bootstrap warns and falls back to full replay when a snapshot read fails but the full history is still on the server", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const originalWrite = process.stderr.write;
+  let warned = "";
+  process.stderr.write = (chunk) => { warned += chunk; return true; };
+  try {
+    const result = await pullBootstrap(
+      { team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+        publicSnapshotCall: async () => ({
+          server_instance_id: serverId, team_id: teamId, team_name: "source",
+          // min_available_seq "0" -- nothing has ever been retention-cut, so
+          // the replay below reconstructs the roster correctly on its own.
+          min_available_seq: "0", features: ["roster-snapshot"],
+        }),
+        requestPublicCall: async (_config, path) => {
+          if (path === "/v1/roster-snapshot") throw new Error("HTTP 503 unavailable");
+          return { messages: [], next_after: "0", has_more: false };
+        },
+        rosterDriverCall: async () => { throw new Error("must not seed when the read failed"); },
+        driverCall: async () => [{ type: "sync_apply_result" }],
+        eventCall: async () => {},
+      },
+    );
+    assert.equal(result.imported, 0);
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.match(warned, /roster snapshot could not be read or verified/u);
+  assert.match(warned, /full roster history is still on the server/u);
+});
+
+test("pull bootstrap stops, not warns, when min_available_seq is 1 -- the row at sequence 1 is already gone, not merely a floor", async () => {
+  // The server's retention deletes every row with team_seq <= through and
+  // THEN stores min_available_seq = through, so a floor of "1" already
+  // means the row at sequence 1 is gone -- not "replay starts at 1 and
+  // reaches everything", the way "<= 1" would wrongly treat it. Only "0"
+  // (through has never moved) means nothing has ever been cut.
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  await assert.rejects(pullBootstrap(
+    { team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "1", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_config, path) => {
+        if (path === "/v1/roster-snapshot") throw new Error("HTTP 503 unavailable");
+        throw new Error("must not fetch messages before the stop is resolved");
+      },
+      rosterDriverCall: async () => { throw new Error("must not seed on a failed read"); },
+      eventCall: async () => {},
+    },
+  ), /snapshot could not be read or verified.*retention has already cut.*Rerun: bash .*remote\.sh. pull --endpoint/su);
+});
+
+test("pull bootstrap seeds the identical records on a retried bootstrap, not just the identical mutation_id", async () => {
+  // roster-sync.mjs's own apply() compares a mutation_id's full projection
+  // content across attempts and throws "roster mutation id maps to
+  // different content" the moment anything -- including occurred_at --
+  // differs from what an earlier attempt already journaled. A seed built
+  // from wall-clock time would make every retry fail this way.
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const member = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "5", [member]);
+  const captured = [];
+  const run = () => pullBootstrap(
+    { team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        min_available_seq: "0", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_config, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "5", epoch: 0, blob };
+        return { messages: [], next_after: "0", has_more: false };
+      },
+      rosterDriverCall: async (_operation, _config, input) => {
+        captured.push(input);
+        return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+      },
+      driverCall: async () => [{ type: "sync_apply_result" }],
+      eventCall: async () => {},
+    },
+  );
+  await run();
+  // A real retry does not land in the same millisecond; wait long enough
+  // that a wall-clock-derived record would actually differ, so this test
+  // cannot pass by accident on two calls fast enough to share a timestamp.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await run();
+  assert.equal(captured.length, 2);
+  assert.deepEqual(captured[0], captured[1]);
+});
+
+test("pull bootstrap distinguishes a local write failure from a read/verify failure, and always stops", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const member = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "alice" };
+  const blob = sealedRosterSnapshotBlob(teamId, "0", "5", [member]);
+  await assert.rejects(pullBootstrap(
+    { team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+      publicSnapshotCall: async () => ({
+        server_instance_id: serverId, team_id: teamId, team_name: "source",
+        // Full history on the server; a write failure must still stop,
+        // since it is this machine's own storage, not retention.
+        min_available_seq: "0", features: ["roster-snapshot"],
+      }),
+      requestPublicCall: async (_config, path) => {
+        if (path === "/v1/roster-snapshot") return { sequence: "5", epoch: 0, blob };
+        throw new Error("must not fetch messages before the write failure is resolved");
+      },
+      rosterDriverCall: async () => { throw new Error("disk full"); },
+      eventCall: async () => {},
+    },
+  ), /read and verified, but could not be written locally \(disk full\).*Rerun: bash .*remote\.sh. pull --endpoint/su);
+});
+
+test("pull bootstrap skips the roster snapshot read entirely when the feature is not listed", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const requestedPaths = [];
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source", min_available_seq: "0",
+    }),
+    requestPublicCall: async (_config, path) => {
+      requestedPaths.push(path);
+      return { messages: [], next_after: "0", has_more: false };
+    },
+    driverCall: async () => [{ type: "sync_apply_result" }],
+    rosterDriverCall: async () => { throw new Error("must not be called"); },
+    eventCall: async () => {},
+  });
+  assert.ok(!requestedPaths.includes("/v1/roster-snapshot"));
+});
+
+test("pull bootstrap takes today's path for an empty team even when the feature is listed", async () => {
+  // sequence null: the feature is advertised, but no snapshot has ever been
+  // written (a freshly connected but still-empty team). Nothing to seed,
+  // nothing to skip -- every roster mutation in the stream applies as
+  // before.
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  const rosterInputs = [];
+  await pullBootstrap({ team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+    publicSnapshotCall: async () => ({
+      server_instance_id: serverId, team_id: teamId, team_name: "source",
+      min_available_seq: "0", features: ["roster-snapshot"],
+    }),
+    requestPublicCall: async (_config, path) => {
+      if (path === "/v1/roster-snapshot") return { sequence: null, epoch: null, blob: null };
+      return { messages: [], next_after: "0", has_more: false };
+    },
+    driverCall: async () => [{ type: "sync_apply_result" }],
+    rosterDriverCall: async (operation, _config, input) => {
+      rosterInputs.push(input);
+      return [{ type: "roster_sync_apply_outcome", status: "imported" }];
+    },
+    eventCall: async () => {},
+  });
+  assert.equal(rosterInputs.length, 0);
+});
+
 test("pull bootstrap rejects unsupported projection kinds before either cursor advances", async () => {
   const teamId = "018f3f7e-0000-7000-8000-000000000001";
   const serverId = "018f3f7e-0000-7000-8000-000000000002";
@@ -4480,7 +5343,7 @@ test("pull bootstrap rejects unsupported projection kinds before either cursor a
   assert.equal(rosterApplied, false);
 });
 
-test("cycle pushes a key rotation alone and waits for ordered pull before activation", async () => {
+test("cycle pushes a key rotation alone and activates it once the server has acknowledged it", async () => {
   const rotationWire = "550e8400-e29b-41d4-a716-446655440003";
   const messageWire = "550e8400-e29b-41d4-a716-446655440004";
   const projection = {
@@ -4510,9 +5373,6 @@ test("cycle pushes a key rotation alone and waits for ordered pull before activa
         type: "sync_state",
         driver_generation: "018f3f7e-0000-7000-8000-000000000099",
         transport_cursor: "0",
-      }, {
-        type: "sync_push_candidate", local_position: "1", local_id: "message",
-        id: messageWire, envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" },
       }];
       if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0" }];
       throw new Error(`unexpected storage operation ${operation}`);
@@ -4534,7 +5394,9 @@ test("cycle pushes a key rotation alone and waits for ordered pull before activa
     eventCall: async () => {},
     readStateCycleCall: async () => {},
   });
-  assert.equal(activated, 0);
+  // Its own announcement comes back in the pull as a row this machine already
+  // holds, which activates nothing, so the acknowledgement is what does it.
+  assert.equal(activated, 1);
 });
 
 test("cycle records a pulled key rotation before halting for a missing replacement key", async () => {
@@ -4597,6 +5459,84 @@ test("cycle records a pulled key rotation before halting for a missing replaceme
 // These exercise cycle's own `writeProfile.eligible && candidates.length ===
 // pushLimit`; the runLoop tests above hand-write pushSaturated, so without
 // these a broken signal in cycle would leave every adaptive test green.
+
+test("cycle: while a key rotation is announced but not in force, the storage driver is told not to seal new rows", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-rotation-hold-"));
+  const saved = process.env.SKILL_DIR;
+  process.env.SKILL_DIR = root;
+  try {
+    await mkdir(join(root, "teams", "demo"), { recursive: true });
+    await writeFile(join(root, "teams", "demo", "roster.jsonl"),
+      '{"type":"key_rotated","id":"x","epoch":"1","key_id":"k","fingerprint":"f"}\n');
+    const seen = [];
+    const sealed = { ...config, cipher_profile: "age-v1",
+      age_v1: { epoch_snapshots: [{ history: [{ epoch_revision: "0", effective_from_seq: "1",
+        key_id: "k0", recipients: ["age1" + "q".repeat(58)] }] }] } };
+    await cycle(sealed, { pushLimit: 100, pullLimit: 1000 }, {
+      healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+      requestCall: async (_config, path) => {
+        if (path === "/v1/capabilities") return capsFor(["age-v1"]);
+        if (path.startsWith("/v1/messages?after=")) return { messages: [], next_after: "0", has_more: false };
+        throw new Error(`unexpected request ${path}`);
+      },
+      driverCall: async (operation, _config, input) => {
+        if (operation === "prepare") {
+          seen.push(input[0].allow_new);
+          return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099", transport_cursor: "0" }];
+        }
+        if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0" }];
+        throw new Error(`unexpected storage operation ${operation}`);
+      },
+      rosterDriverCall: async (operation) => operation === "prepare" ?
+        [{ type: "roster_sync_state", transport_cursor: "0" }] : [],
+      logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    });
+    assert.deepEqual(seen, [false]);
+  } finally {
+    if (saved === undefined) delete process.env.SKILL_DIR; else process.env.SKILL_DIR = saved;
+  }
+});
+
+test("cycle: rows already sealed to the old key go out before a key rotation announcement, which then goes alone", async () => {
+  const messageWire = "550e8400-e29b-41d4-a716-446655440004";
+  const rotationWire = "550e8400-e29b-41d4-a716-446655440003";
+  const projection = { kind: "key_rotated", mutation_id: "018f3f7e-0000-7000-8000-000000000023", epoch: "1",
+    key_id: "epoch-20260729010000-abcd", fingerprint: "c".repeat(64), occurred_at: "2026-07-29T01:00:00.000000Z" };
+  const runOnce = async (sealedRows) => {
+    const sent = [];
+    await cycle(config, { pushLimit: 100, pullLimit: 1000 }, {
+      healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+      requestCall: async (_config, path, init) => {
+        if (path === "/v1/capabilities") return capsFor(["none"]);
+        if (path === "/v1/messages" && init?.method === "POST") {
+          const ids = JSON.parse(init.body).messages.map((item) => item.id);
+          sent.push(ids);
+          return { acks: ids.map((id, index) => ({ id, server_seq: String(index + 1), disposition: "stored" })) };
+        }
+        if (path.startsWith("/v1/messages?after=")) return { messages: [], next_after: "0", has_more: false };
+        throw new Error(`unexpected request ${path}`);
+      },
+      driverCall: async (operation) => {
+        if (operation === "prepare") return [{ type: "sync_state", driver_generation: "018f3f7e-0000-7000-8000-000000000099",
+          transport_cursor: "0" }, ...(sealedRows ? [{ type: "sync_push_candidate", local_position: "1", local_id: "message",
+          id: messageWire, envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" } }] : [])];
+        if (operation === "reconcile") return [{ type: "sync_reconcile_result", push_cursor: "1" }];
+        if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0" }];
+        throw new Error(`unexpected storage operation ${operation}`);
+      },
+      rosterDriverCall: async (operation) => {
+        if (operation === "prepare") return [{ type: "roster_sync_push_candidate", local_position: projection.mutation_id,
+          local_id: projection.mutation_id, id: rotationWire, envelope: { v: 1, cipher: "none", key_id: null, blob: "e30=" }, projection }];
+        if (operation === "reconcile") return [{ type: "roster_sync_reconcile_result", count: 1 }];
+        throw new Error(`unexpected roster operation ${operation}`);
+      },
+      activateKeyRotationsCall: async () => {}, logApplyCall: async () => {}, eventCall: async () => {}, readStateCycleCall: async () => {},
+    });
+    return sent;
+  };
+  assert.deepEqual(await runOnce(true), [[messageWire]]);
+  assert.deepEqual(await runOnce(false), [[rotationWire]]);
+});
 
 function capsFor(writeCiphers) {
   return {

@@ -76,6 +76,9 @@ esac
 [ -n "$BODY" ] || [ -n "$BODY_NUL_FILE" ] || die "the message body is empty — nothing to send"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
+# shellcheck source=lib/duet-life.sh
+. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}"
 source "$SCRIPT_DIR/lib/storage.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/validate.sh"
@@ -168,7 +171,30 @@ if [ -n "${_agmsg_send_rc:-}" ]; then
   exit "$_agmsg_send_rc"
 fi
 
-echo "Sent to $TO in team $TEAM"
+# A team that syncs on demand has no engine to carry the message, so one bounded
+# round trip runs here. "On the server" is said only when the server acknowledged
+# it; anything else is said as queued, with the reason, and the message stays
+# stored and goes out with the next round trip.
+if [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
+  # shellcheck source=scripts/lib/fetch-team.sh
+  . "$SCRIPT_DIR/lib/fetch-team.sh"
+fi
+if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_demand "$TEAM"; then
+  if agmsg_fetch_round "$TEAM" "$(agmsg_fetch_bound AGMSG_SEND_FETCH_SECONDS 10)"; then
+    echo "Sent to $TO in team $TEAM (on the server)"
+  else
+    [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"
+    echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON"
+    # On a Dot the queued message is local until the next backup is uploaded: ask for it now.
+    if [ -r "$SCRIPT_DIR/lib/duet-backup.sh" ]; then
+      # shellcheck source=lib/duet-backup.sh
+      . "$SCRIPT_DIR/lib/duet-backup.sh"
+      agmsg_dots_terminal_active "$SCRIPT_DIR/.." && agmsg_duet_backup_after "$SCRIPT_DIR/.."
+    fi
+  fi
+else
+  echo "Sent to $TO in team $TEAM"
+fi
 
 # agmsgd could not reach this recipient's live session for a while (a record in
 # run/down/, scripts/lib/down-notice.sh): the message is stored, and the sender is

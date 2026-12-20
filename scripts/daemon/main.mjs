@@ -26,6 +26,8 @@ import { ensureTerminalPokeChannelSchema } from "./channels/terminal-poke-store.
 import { createGrokQueueChannel } from "./channels/grok-queue.mjs";
 import { createCodexPaneFillChannel } from "./channels/codex-pane-fill.mjs";
 import { extendPathFromRecord } from "./tool-path.mjs";
+import { createSyncSupervisor } from "./sync-supervisor.mjs";
+import { createDuetBackupChannel } from "./channels/duet-backup.mjs";
 import { ensureGrokQueueChannelSchema } from "./channels/grok-queue-store.mjs";
 
 import { withDeadline, PollDeadlineError, CHANNEL_DEADLINE_MS, CYCLE_DEADLINE_MS, STOP_DEADLINE_MS } from './poll-deadline.mjs';
@@ -50,6 +52,8 @@ export function createDefaultChannels({ db, installRoot, expectedOpGen }) {
     createTerminalPokeChannel({ db, installRoot, expectedOpGen }),
     createGrokQueueChannel({ db, installRoot, expectedOpGen }),
     createCodexPaneFillChannel({ installRoot }),
+    createSyncSupervisor({ installRoot }),
+    createDuetBackupChannel({ installRoot }),
   ];
 }
 
@@ -268,6 +272,8 @@ export async function main(db, { installRoot, manifest, manifestText, expectedDe
         }
         return out;
       },
+      onNoticeAck: (notice) => channelHooks.some(hook => hook.acknowledgeNotice?.(notice)),
+      onCodexNoticeAck: (notice) => channelHooks.find(hook => hook.seatKind === "codex")?.acknowledgeNotice?.(notice) ?? false,
       onStatus: async () => classify({ owner: { gen, state: "ready", version }, intent: {}, alive: true, reachable: true }),
     },
   });

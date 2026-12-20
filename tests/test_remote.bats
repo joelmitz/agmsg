@@ -16,6 +16,7 @@ setup() {
   MOCK_TEAM_CIPHER_PROFILE=age-v1
   MOCK_CONNECT_STATUS=""
   export MOCK_CONNECT_STATUS
+  MOCK_PULL_MIN_AVAILABLE_SEQ=""
   export PEER_SKILL_DIR=""
   # Some cases deliberately remove python3 from PATH to verify the control-plane
   # gate. Resolve the fixture interpreter in each test process before that
@@ -33,6 +34,9 @@ setup() {
   MOCK_CONNECT_TEAM_NAME="${MOCK_CONNECT_TEAM_NAME:-}" \
   MOCK_CONNECT_STATUS="${MOCK_CONNECT_STATUS:-}" \
   MOCK_TEAM_CIPHER_PROFILE="${MOCK_TEAM_CIPHER_PROFILE-age-v1}" \
+  MOCK_TEAM_FEATURES="${MOCK_TEAM_FEATURES:-}" \
+  MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="${MOCK_ROSTER_SNAPSHOT_WRITE_STATUS:-}" \
+  MOCK_PULL_MIN_AVAILABLE_SEQ="${MOCK_PULL_MIN_AVAILABLE_SEQ:-}" \
     "$MOCK_PYTHON3" "$BATS_TEST_DIRNAME/helpers/mock_remote_server.py" 0 \
     </dev/null > "$TEST_SKILL_DIR/server.port" 2>"$TEST_SKILL_DIR/server.log" 3>&- &
   MOCK_SERVER_PID=$!
@@ -216,6 +220,9 @@ restart_mock_server() {
   MOCK_CONNECT_TEAM_NAME="${MOCK_CONNECT_TEAM_NAME:-}" \
   MOCK_CONNECT_STATUS="${MOCK_CONNECT_STATUS:-}" \
   MOCK_TEAM_CIPHER_PROFILE="${MOCK_TEAM_CIPHER_PROFILE-age-v1}" \
+  MOCK_TEAM_FEATURES="${MOCK_TEAM_FEATURES:-}" \
+  MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="${MOCK_ROSTER_SNAPSHOT_WRITE_STATUS:-}" \
+  MOCK_PULL_MIN_AVAILABLE_SEQ="${MOCK_PULL_MIN_AVAILABLE_SEQ:-}" \
     "$MOCK_PYTHON3" "$BATS_TEST_DIRNAME/helpers/mock_remote_server.py" 0 \
       </dev/null > "$TEST_SKILL_DIR/server.port" 2>"$TEST_SKILL_DIR/server.log" 3>&- &
   MOCK_SERVER_PID=$!
@@ -266,6 +273,59 @@ skip_if_no_age() {
   [ "$status" -eq 0 ]
 }
 
+# --- roster-snapshot: connect writes the first one, when offered -----------
+
+@test "connect: writes the first roster snapshot when the server lists the feature" {
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  refute grep -qF 'roster snapshot could not be written' <<<"$output"
+  local team_id
+  team_id="$(_binding_field testteam remote_team_id)"
+  run curl -sS "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"sequence": "0"'* ]]
+}
+
+@test "connect: without the feature, nothing is written and today's path is unchanged" {
+  # MOCK_TEAM_FEATURES is unset (default empty) in setup(): no features field
+  # at all, same as a server that predates roster-snapshot.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  local team_id
+  team_id="$(_binding_field testteam remote_team_id)"
+  run curl -sS "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"sequence": null'* ]]
+}
+
+@test "connect: a roster snapshot write that fails is a stated line, not a silent drop, and connect still succeeds" {
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="500"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "roster snapshot could not be written" <<<"$output"
+  grep -qF "write-roster-snapshot --team" <<<"$output"
+  # Not just a string that mentions the command -- the exact line printed,
+  # run as-is, must actually resolve and run the real script (bare
+  # "remote-sync.sh" is not on PATH, which fails as "command not found", exit
+  # 127, before ever reaching the network -- this catches that regression
+  # directly rather than trusting a substring match). The mock still answers
+  # 500 here, so this run fails too, but for the SAME reason the first one
+  # did (the server refused the write), not because the shell could not find
+  # the script.
+  local retry_cmd
+  retry_cmd="$(grep -o 'Run: .*to retry\.' <<<"$output" | sed -e 's/^Run: //' -e 's/ to retry\.$//')"
+  [ -n "$retry_cmd" ]
+  run bash -c "$retry_cmd"
+  [ "$status" -ne 127 ]
+  [[ "$output" == *"HTTP 500"* ]]
+}
+
 @test "connect: without --e2ee, an address outside the allowlist is still refused (control)" {
   # 0.0.0.0 is not in the private-range allowlist (10/8, 172.16/12, 192.168/16,
   # 169.254/16, 127/8) and nothing listens on port 1 there, so this fails fast
@@ -275,16 +335,18 @@ skip_if_no_age() {
   [[ "$output" == *"must be https://"* ]]
 }
 
-@test "connect --e2ee: an address the plaintext check would refuse is accepted, since e2ee seals the body before it leaves" {
+@test "connect --e2ee: an address outside the allowlist is refused too, before any request (#2067)" {
   skip_if_no_age
-  # Same address as the control above. Without --e2ee this fails validation
-  # before ever reaching the network. Under --e2ee it must get past the check
-  # and fail at the network instead, for an unrelated reason (nothing listens
-  # on 0.0.0.0:1), never for the address (#1019).
+  # The rule is decided by the address alone, encrypted or not: sealed bodies
+  # do not cover the team id, the endpoint path or the sync metadata. The
+  # refusal comes before the network -- the stated reason, not "connect
+  # failed" from trying 0.0.0.0:1 -- and no binding is written.
   run bash "$SCRIPTS/remote.sh" connect --endpoint "http://0.0.0.0:1" --e2ee testteam
   [ "$status" -ne 0 ]
-  refute grep -qF 'must be https://' <<<"$output"
-  grep -qF 'agmsg: connect failed' <<<"$output"
+  grep -qF 'must be https://' <<<"$output"
+  grep -qF 'encrypted or not' <<<"$output"
+  refute grep -qF 'agmsg: connect failed' <<<"$output"
+  [ ! -f "$TEST_SKILL_DIR/db/remote-sync/testteam.json" ]
 }
 
 # --- #143: a connect that already registered must not dead-end -------------
@@ -812,6 +874,20 @@ _capability_endpoint() {
     "$ENDPOINT/_test/declare-cipher" >/dev/null
   assert_no_capability "Refusing to record a profile" \
     bash "$SCRIPTS/remote.sh" connect --endpoint "$cap" testteam
+}
+
+@test "a 1.9 cloud address derives the approval origin only for agmsg cloud's own host names" {
+  eval "$(sed -n '/^_remote_endpoint_origin() {/,/^}/p' "$SCRIPTS/remote.sh")"
+  eval "$(sed -n '/^_remote_legacy_cloud_device_origin() {/,/^}/p' "$SCRIPTS/remote.sh")"
+  export AGMSG_CLOUD_HOME="$BATS_TEST_TMPDIR/no-cloud-home"
+  [ "$(_remote_legacy_cloud_device_origin 'https://sync.agmsg.cloud/t/agsy_x')" = "https://api.agmsg.cloud" ]
+  [ "$(_remote_legacy_cloud_device_origin 'https://sync.stg.agmsg.cloud/t/agsy_x')" = "https://api.stg.agmsg.cloud" ]
+  # A self-hosted server named sync.<something> keeps its single origin: nothing is derived.
+  [ -z "$(_remote_legacy_cloud_device_origin 'https://sync.example.org/t/opaque')" ]
+  [ -z "$(_remote_legacy_cloud_device_origin 'https://sync.agmsg.cloud.example.org/t/opaque')" ]
+  # Not a 1.9 cloud address at all.
+  [ -z "$(_remote_legacy_cloud_device_origin 'https://sync.agmsg.cloud')" ]
+  [ -z "$(_remote_legacy_cloud_device_origin 'http://192.168.1.10:8787')" ]
 }
 
 @test "redaction: the helper drops path, query, fragment and userinfo" {
@@ -1342,36 +1418,9 @@ _drop_local_member() {
   [[ "$output" == *"encryption: age-v1, key present"* ]]
 }
 
-@test "connect --e2ee: one engine cycle accepts an endpoint outside the plaintext allowlist" {
-  skip_if_no_age
-  local public_endpoint="http://0.0.0.0:$MOCK_PORT"
-
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$public_endpoint" --e2ee testteam
-  [ "$status" -eq 0 ]
-  grep -qF "Connected: team 'testteam' (age-v1 encrypted)." <<<"$output"
-
-  # connect waits only for the engine's capabilities marker. The cycle stamp
-  # is stronger evidence: it is written only after a complete health,
-  # capability, pull, and push cycle has returned successfully.
-  wait_for_file "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
-  grep -qF '"type":"sync_cycle_stamp"' \
-    "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
-}
-
-@test "set-endpoint: an age-v1 team may move to an address outside the plaintext allowlist, decided by its own binding (#1019)" {
+@test "set-endpoint: an age-v1 team is refused a move to an address outside the allowlist (#2067)" {
   skip_if_no_age
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
-  [ "$status" -eq 0 ]
-  run bash "$SCRIPTS/remote.sh" set-endpoint --endpoint "http://0.0.0.0:$MOCK_PORT" testteam
-  [ "$status" -eq 0 ]
-  refute grep -qF 'must be https://' <<<"$output"
-  [ "$(_binding_field testteam endpoint)" = "http://0.0.0.0:$MOCK_PORT" ]
-}
-
-@test "set-endpoint: a plaintext team is still refused a move to an address outside the allowlist" {
-  MOCK_TEAM_CIPHER_PROFILE=none
-  restart_mock_server
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
   [ "$status" -eq 0 ]
   run bash "$SCRIPTS/remote.sh" set-endpoint --endpoint "http://0.0.0.0:$MOCK_PORT" testteam
   [ "$status" -ne 0 ]
@@ -1776,23 +1825,6 @@ PY
   [ "$(sqlite_mem "SELECT json_extract('$(echo "$output" | sed "s/'/''/g")', '\$.state');")" = "disconnected" ]
   [ "$(sqlite_mem "SELECT json_extract('$(echo "$output" | sed "s/'/''/g")', '\$.engine_state');")" = "stopped" ]
   [ "$(sqlite_mem "SELECT json_type('$(echo "$output" | sed "s/'/''/g")', '\$.engine_pid');")" = "null" ]
-}
-
-@test "status --json: the endpoint is scheme, host and port only, as in the text status" {
-  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
-  bash "$SCRIPTS/remote.sh" disconnect testteam
-  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" updated
-  updated="$(jq '.remote_binding.endpoint = "http://user:pw@127.0.0.1:1/t/path-part/x?q=1#frag"' "$cfg")"
-  printf '%s' "$updated" > "$cfg"
-  run bash "$SCRIPTS/remote.sh" status testteam --json
-  [ "$status" -eq 0 ]
-  [ "$(sqlite_mem "SELECT json_extract('$(echo "$output" | sed "s/'/''/g")', '\$.endpoint');")" = "http://127.0.0.1:1" ]
-  refute grep -Fq 'path-part' <<<"$output"
-  refute grep -Fq 'user:pw' <<<"$output"
-  refute grep -Fq 'q=1' <<<"$output"
-  run bash "$SCRIPTS/remote.sh" status --json
-  [ "$status" -eq 0 ]
-  refute grep -Fq 'path-part' <<<"$output"
 }
 
 @test "status --json: errors for a team that has never been connected" {
@@ -2484,6 +2516,99 @@ PY_BIND
   [ "$(storage_history mixed | jq -s 'length')" -eq 73 ]
 }
 
+@test "remote pull: seeds the roster from a snapshot and still applies later roster events" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+
+  # A snapshot at sequence "5" covering the first 5 of the fixture's 7
+  # member_joined events (member-1..member-5); server_seq 6 and 7 are
+  # deliberately left out, so a correct pull must get them from replay, not
+  # from the snapshot.
+  local blob
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    const members = Array.from({ length: 5 }, (_, i) => ({
+      member_id: `018f3f7e-4444-7000-8000-${String(i + 1).padStart(12, "0")}`,
+      name: `member-${i + 1}`,
+    }));
+    const blob = sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: "5", cipher: "none",
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "5", members },
+    });
+    process.stdout.write(blob);
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$PULL_TEAM_ID")"
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $PULL_TEAM_ID" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" '{sequence: "5", epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" seeded
+  [ "$status" -eq 0 ]
+  grep -qF "80 message(s)" <<<"$output"
+
+  local cfg
+  cfg="$TEST_SKILL_DIR/teams/seeded/config.json"
+  [ "$(sqlite_mem "SELECT COUNT(*) FROM json_each(
+      json_extract(readfile('$(rf "$cfg")'), '\$.agents'));")" -eq 7 ]
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  [ "$(storage_history seeded | jq -s 'length')" -eq 73 ]
+}
+
+@test "remote pull: a roster snapshot that cannot be read fails the pull, not silently, once retention has cut the history" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  # Past the mixed fixture's own roster events (server_seq 1-7): retention
+  # has cut the history a replay would otherwise reconstruct the roster
+  # from, so a snapshot that cannot be read must stop the pull rather than
+  # fall back to that now-incomplete replay.
+  MOCK_PULL_MIN_AVAILABLE_SEQ="8"
+  restart_mock_server
+  run curl -sS "$ENDPOINT/_test/fail-next?route=roster-snapshot"
+  [ "$status" -eq 0 ]
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" unreadable
+  [ "$status" -ne 0 ]
+  grep -qF "snapshot could not be read" <<<"$output"
+  grep -qF "remote.sh' pull --endpoint" <<<"$output"
+
+  # Not just a string that mentions a command -- the exact line printed, run
+  # as-is, must resolve (an absolute, shell-quoted path to remote.sh) rather
+  # than fail with "command not found" before ever reaching the network.
+  local retry_cmd
+  retry_cmd="$(grep -o 'Rerun: .*$' <<<"$output" | sed -e 's/^Rerun: //')"
+  [ -n "$retry_cmd" ]
+  run bash -c "$retry_cmd"
+  [ "$status" -ne 127 ]
+}
+
+@test "remote pull: a roster snapshot that cannot be read still succeeds, with one warning, when the full history is on the server" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  # MOCK_PULL_MIN_AVAILABLE_SEQ left unset ("0"): nothing has been
+  # retention-cut, so the ordinary replay below reconstructs the whole
+  # roster correctly on its own even without the snapshot.
+  restart_mock_server
+  run curl -sS "$ENDPOINT/_test/fail-next?route=roster-snapshot"
+  [ "$status" -eq 0 ]
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" warned
+  [ "$status" -eq 0 ]
+  grep -qF "roster snapshot could not be read" <<<"$output"
+  grep -qF "full roster history is still on the server" <<<"$output"
+  grep -qF "80 message(s)" <<<"$output"
+
+  local cfg
+  cfg="$TEST_SKILL_DIR/teams/warned/config.json"
+  [ "$(sqlite_mem "SELECT COUNT(*) FROM json_each(
+      json_extract(readfile('$(rf "$cfg")'), '\$.agents'));")" -eq 7 ]
+}
+
 @test "remote pull: a stream that carried the roster keeps the ordinary advice (#743)" {
   # The positive control for the warning asserted in "clones a team". Without a
   # pull that DOES materialise a roster, a warning printed on every pull and one
@@ -2533,58 +2658,42 @@ PY_BIND
   [ "$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.remote_binding.cipher_profile');")" = "age-v1" ]
 }
 
-@test "sync start: an age-v1 team that 1.9.3 stopped for its internet http address syncs again, with no set-endpoint (#1019)" {
+@test "sync start: an age-v1 binding recorded on an internet http address is refused with the reason and the way out (#2067)" {
   skip_if_no_age
-  # The state 1.9.3 left behind: an age-v1 team connected (as 1.9.2 allowed)
-  # to an internet http:// address, its engine down, and the refusal as the
-  # last fatal in its log. Starting it again is enough.
-  run bash "$SCRIPTS/remote.sh" connect --endpoint "http://0.0.0.0:$MOCK_PORT" --e2ee testteam
+  # A binding the old age-v1 exemption (#1019) let connect record. Upgrading
+  # must not leave it syncing over plaintext, nor fail without saying why.
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
   [ "$status" -eq 0 ]
   bash "$SCRIPTS/remote.sh" sync stop testteam
-  printf '%s\n' '{"at":"2026-11-30T08:00:00.000Z","event":"fatal","message":"connected team endpoint is refused: it must be https://, or http:// to a private IP address. Move the team with `remote.sh set-endpoint --endpoint <url> <team>`."}' \
-    >> "$TEST_SKILL_DIR/run/remote-sync.testteam.log"
-  run bash "$SCRIPTS/remote.sh" status testteam
-  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  sqlite_mem "SELECT json_set(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.remote_binding.endpoint', 'http://0.0.0.0:$MOCK_PORT');" > "$cfg.tmp"
+  mv "$cfg.tmp" "$cfg"
+  [ "$(_binding_field testteam endpoint)" = "http://0.0.0.0:$MOCK_PORT" ]
 
   run bash "$SCRIPTS/remote.sh" sync start testteam
-  [ "$status" -eq 0 ]
+  [ "$status" -ne 0 ]
+  # The engine stops before any request and records why; status shows it.
+  # (`sync start` itself reports only that the engine did not become ready,
+  # as it does for every fatal start.)
   run bash "$SCRIPTS/remote.sh" status testteam
-  grep -qF 'engine running' <<<"$output"
-  refute grep -qF 'last fatal' <<<"$output"
-  [ "$(_binding_field testteam endpoint)" = "http://0.0.0.0:$MOCK_PORT" ]
+  grep -qF 'last fatal: connected team endpoint is refused' <<<"$output"
+  grep -qF 'encrypted or not' <<<"$output"
+  grep -qF 'set-endpoint --endpoint' <<<"$output"
+
+  # The way out it names works: moving to an accepted address starts the engine.
+  run bash "$SCRIPTS/remote.sh" set-endpoint --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(_binding_field testteam endpoint)" = "$ENDPOINT" ]
 }
 
-@test "remote pull: without --e2ee an address outside the allowlist is refused before any request, and the refusal names --e2ee" {
+@test "remote pull: an age-v1 team is refused an address outside the allowlist before any request (#2067)" {
   MOCK_TEAM_CIPHER_PROFILE=age-v1
   restart_mock_server
   run bash "$SCRIPTS/remote.sh" pull --endpoint "http://0.0.0.0:$MOCK_PORT" --team-id "$PULL_TEAM_ID" encrypted
   [ "$status" -ne 0 ]
   grep -qF 'must be https://' <<<"$output"
-  grep -qF -- '--e2ee' <<<"$output"
-  # Refused by the address, before the team snapshot: pull's own progress
-  # lines (the first is printed before the first request) never start.
-  refute grep -qF 'pulling encrypted' <<<"$output"
-}
-
-@test "remote pull --e2ee: an encrypted team is pulled from an address outside the plaintext allowlist" {
-  MOCK_TEAM_CIPHER_PROFILE=age-v1
-  restart_mock_server
-  run bash "$SCRIPTS/remote.sh" pull --e2ee --endpoint "http://0.0.0.0:$MOCK_PORT" --team-id "$PULL_TEAM_ID" encrypted
-  [ "$status" -eq 0 ]
-  refute grep -qF 'must be https://' <<<"$output"
-  local cfg="$TEST_SKILL_DIR/teams/encrypted/config.json"
-  [ "$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$cfg")') AS TEXT), '\$.remote_binding.cipher_profile');")" = "age-v1" ]
-  [ "$(_binding_field encrypted endpoint)" = "http://0.0.0.0:$MOCK_PORT" ]
-}
-
-@test "remote pull --e2ee: a team the server declares plaintext is refused after the snapshot, before any message is fetched" {
-  MOCK_TEAM_CIPHER_PROFILE=none
-  restart_mock_server
-  run bash "$SCRIPTS/remote.sh" pull --e2ee --endpoint "http://0.0.0.0:$MOCK_PORT" --team-id "$PULL_TEAM_ID" plainteam
-  [ "$status" -ne 0 ]
-  grep -qF "pull --e2ee: the server declares team 'plainteam' as not encrypted" <<<"$output"
-  # The snapshot was asked for (its progress line printed) and nothing after it.
-  grep -qF 'pulling plainteam' <<<"$output"
+  # Refused by the address, before the team snapshot: pull's own progress lines
+  # never start.
   refute grep -qF 'fetching messages' <<<"$output"
 }
 
@@ -2738,6 +2847,9 @@ PY_BIND
     echo 'set -euo pipefail'
     echo 'SCRIPT_DIR="$1"; CONNECTION_ROOT="$2"; cfg="$3"'
     echo '. "$SCRIPT_DIR/lib/storage.sh"'
+    echo '. "$SCRIPT_DIR/lib/node.sh"'
+    echo '. "$SCRIPT_DIR/lib/age.sh"'
+    sed -n '/^_remote_sql() {/p' "$SCRIPTS/remote.sh"
     sed -n '/^_remote_read_config_field() {/,/^}/p' "$SCRIPTS/remote.sh"
     sed -n '/^_remote_holds_current_key() {/,/^}/p' "$SCRIPTS/remote.sh"
     echo '_remote_holds_current_key keyed "$cfg"'
@@ -3335,6 +3447,26 @@ broken_digest_path() {
   [ ! -d "$TEST_SKILL_DIR/teams/pulled-team" ]
 }
 
+@test "remote pull: a server without name lookup says so and prints the --team-id retry line" {
+  MOCK_LOOKUP_BAD=not_found restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" pulled-team
+  [ "$status" -ne 0 ]
+  printf '%s' "$output" | grep -q 'cannot find teams by name'
+  printf '%s' "$output" | grep -q "pull --endpoint .* --team-id <team-id> 'pulled-team'"
+  printf '%s' "$output" | grep -q 'remote_team_id'
+  refute grep -q 'HTTP 404' <<<"$output"
+  refute grep -q 'could not look up' <<<"$output"
+  [ ! -d "$TEST_SKILL_DIR/teams/pulled-team" ]
+}
+
+@test "remote pull: the --team-id retry line carries the server address only, never a path" {
+  MOCK_LOOKUP_BAD=not_found restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT/t/old_private_marker" pulled-team
+  [ "$status" -ne 0 ]
+  printf '%s' "$output" | grep -q 'cannot find teams by name'
+  refute grep -q 'old_private_marker' <<<"$output"
+}
+
 @test "remote pull: --team-id still resolves a shared name" {
   MOCK_DUPLICATE_NAME=pulled-team restart_mock_server
   run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" pulled-team
@@ -3619,6 +3751,9 @@ make_lock() {  # make_lock <team> [pid]
 start_second_mock_server() {
   : > "$TEST_SKILL_DIR/server-b.port"
   MOCK_TEAM_CIPHER_PROFILE="${MOCK_TEAM_CIPHER_PROFILE-age-v1}" \
+  MOCK_TEAM_FEATURES="${MOCK_TEAM_FEATURES:-}" \
+  MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="${MOCK_ROSTER_SNAPSHOT_WRITE_STATUS:-}" \
+  MOCK_PULL_MIN_AVAILABLE_SEQ="${MOCK_PULL_MIN_AVAILABLE_SEQ:-}" \
     "$MOCK_PYTHON3" "$BATS_TEST_DIRNAME/helpers/mock_remote_server.py" 0 \
       </dev/null > "$TEST_SKILL_DIR/server-b.port" 2>"$TEST_SKILL_DIR/server-b.log" 3>&- &
   MOCK_SERVER_B_PID=$!
@@ -3874,4 +4009,721 @@ PY
   [ "$(_config_json_path rebound 'previous_bindings[0].server_instance_id')" = "$old_instance" ]
   [ "$(_config_json_path rebound 'previous_bindings[0].endpoint')" = "https://old-server.example:8443/t/former_home" ]
   [ -n "$(_config_json_path rebound 'previous_bindings[0].replaced_at')" ]
+}
+
+# --- --sync fetch: start from now, a mode per team, no engine ----------------
+
+# seed_roster_snapshot <sequence> [<member count>]: the server holds a roster
+# snapshot valid as of that sequence.
+seed_roster_snapshot() {
+  local seq="$1" count="${2:-5}" blob
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    const count = Number(process.argv[4]);
+    const members = Array.from({ length: count }, (_, i) => ({
+      member_id: `018f3f7e-4444-7000-8000-${String(i + 1).padStart(12, "0")}`,
+      name: `member-${i + 1}`,
+    }));
+    process.stdout.write(sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: process.argv[3], cipher: "none",
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: process.argv[3], members },
+    }));
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$PULL_TEAM_ID" "$seq" "$count")"
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $PULL_TEAM_ID" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" --arg seq "$seq" '{sequence: $seq, epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+}
+
+# The transport cursor the local store holds for a team.
+fetch_cursor() {
+  # shellcheck disable=SC1091
+  . "$SCRIPTS/lib/storage.sh"
+  sqlite3 "$(agmsg_db_path "$1")" "SELECT transport_cursor FROM sync_bindings;" | tr -d '\r' | head -1
+}
+
+mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
+
+@test "remote pull --sync fetch: starts from now on a server that lists roster-snapshot, with no message pulled" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_CIPHER_PROFILE=none
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  seed_roster_snapshot 5
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch fromnow
+  [ "$status" -eq 0 ]
+  grep -qF "starts from now" <<<"$output"
+  grep -qF "0 message(s)" <<<"$output"
+  grep -qF "syncs on demand" <<<"$output"
+  # The roster came from the snapshot; no history row was written.
+  local cfg="$TEST_SKILL_DIR/teams/fromnow/config.json"
+  [ "$(sqlite_mem "SELECT COUNT(*) FROM json_each(
+      json_extract(readfile('$(rf "$cfg")'), '\$.agents'));")" -eq 5 ]
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  [ "$(storage_history fromnow | jq -s 'length')" -eq 0 ]
+  [ "$(fetch_cursor fromnow)" = "5" ]
+  [ "$(head -n 1 "$(mode_file fromnow)")" = "fetch" ]
+  [ "$(sed -n 2p "$(mode_file fromnow)")" = "from-now" ]
+  [ "$(stat -c %a "$(mode_file fromnow)" 2>/dev/null || stat -f %Lp "$(mode_file fromnow)")" = "600" ]
+  # Nothing runs in the background for it.
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.fromnow.pid" ]
+}
+
+@test "remote pull --sync fetch: a retention floor above the snapshot sets the cursor to the floor" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  MOCK_PULL_MIN_AVAILABLE_SEQ="9"
+  restart_mock_server
+  seed_roster_snapshot 5
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch floored
+  [ "$status" -eq 0 ]
+  [ "$(fetch_cursor floored)" = "9" ]
+}
+
+@test "remote pull --sync fetch: a server without roster-snapshot says so and pulls in full" {
+  MOCK_PULL_MIXED=1
+  restart_mock_server
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch nofeature
+  [ "$status" -eq 0 ]
+  grep -qF "cannot start from now (the server does not list roster-snapshot)" <<<"$output"
+  grep -qF "80 message(s)" <<<"$output"
+  # The mode is still the one that was asked for, and the file says how it started.
+  [ "$(head -n 1 "$(mode_file nofeature)")" = "fetch" ]
+  [ "$(sed -n 2p "$(mode_file nofeature)")" = "full: the pull could not start from now" ]
+}
+
+@test "remote pull --sync fetch: a server that holds no snapshot yet says so and pulls in full" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch nosnapshot
+  [ "$status" -eq 0 ]
+  grep -qF "the server holds no roster snapshot yet" <<<"$output"
+  grep -qF "80 message(s)" <<<"$output"
+}
+
+@test "remote pull: --sync takes fetch or engine, and without it nothing is recorded" {
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync bogus bad
+  [ "$status" -ne 0 ]
+  grep -qF -e "--sync takes fetch or engine" <<<"$output"
+
+  MOCK_PULL_MIXED=1
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" plain
+  [ "$status" -eq 0 ]
+  [ ! -e "$(mode_file plain)" ]
+}
+
+@test "remote sync start|stop|restart on a fetch team say it syncs on demand and start nothing" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  seed_roster_snapshot 5
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch ondemand
+  [ "$status" -eq 0 ]
+
+  for action in start stop restart; do
+    run bash "$SCRIPTS/remote.sh" sync "$action" ondemand
+    [ "$status" -eq 0 ]
+    [ "$output" = "Team 'ondemand' syncs on demand; nothing runs in the background." ]
+  done
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.ondemand.pid" ]
+}
+
+@test "remote sync-mode: switching keeps the cursor and the binding, and says what it did" {
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  seed_roster_snapshot 5
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch switch
+  [ "$status" -eq 0 ]
+  local cfg="$TEST_SKILL_DIR/teams/switch/config.json" before after
+  before="$(jq -c '.remote_binding' "$cfg")"
+
+  run bash "$SCRIPTS/remote.sh" sync-mode switch
+  [ "$output" = "Team 'switch' sync mode: fetch" ]
+  run bash "$SCRIPTS/remote.sh" sync-mode switch fetch
+  [ "$status" -eq 0 ]
+  grep -qF "already syncs in fetch mode" <<<"$output"
+
+  run bash "$SCRIPTS/remote.sh" sync-mode switch engine
+  [ "$status" -eq 0 ]
+  grep -qF "now syncs with the resident engine, from the cursor it has" <<<"$output"
+  [ "$(head -n 1 "$(mode_file switch)")" = "engine" ]
+  [ "$(fetch_cursor switch)" = "5" ]
+
+  run bash "$SCRIPTS/remote.sh" sync-mode switch fetch
+  [ "$status" -eq 0 ]
+  grep -qF "now syncs on demand" <<<"$output"
+  grep -qF "The cursor and the binding are kept" <<<"$output"
+  [ "$(fetch_cursor switch)" = "5" ]
+  after="$(jq -c '.remote_binding' "$cfg")"
+  [ "$before" = "$after" ]
+
+  run bash "$SCRIPTS/remote.sh" sync-mode switch bogus
+  [ "$status" -ne 0 ]
+  run bash "$SCRIPTS/remote.sh" sync-mode nosuchteam fetch
+  [ "$status" -ne 0 ]
+}
+
+@test "remote connect --sync fetch: records the mode and starts no engine" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "This team syncs on demand; nothing runs in the background." <<<"$output"
+  [ "$(head -n 1 "$(mode_file testteam)")" = "fetch" ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote connect under agmsgd mode starts agmsgd when it is not running, and says so" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=stopped AGMSG_TEST_DAEMON_START=ok run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd was not running; it is started now and runs the engine for 'testteam'" <<<"$output"
+  grep -qF "agmsg daemon enable" <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote connect under agmsgd mode says plainly when agmsgd could not be started" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=stopped AGMSG_TEST_DAEMON_START=fail run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd is not running and could not be started, so 'testteam' is not syncing" <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote connect under agmsgd mode says why agmsgd could not be started" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=stopped AGMSG_TEST_DAEMON_START=fail \
+    AGMSG_TEST_DAEMON_START_ERROR='agmsg daemon start: no usable Node found (need >= 22.13.0 with node:sqlite), so agmsgd cannot start.' \
+    run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "so 'testteam' is not syncing" <<<"$output"
+  grep -qF "  why: agmsg daemon start: no usable Node found (need >= 22.13.0 with node:sqlite)" <<<"$output"
+  # The summary does not then claim an engine start was requested.
+  grep -qF "Connected: team 'testteam'" <<<"$output"
+  grep -qF "It is not syncing yet: agmsgd could not be started" <<<"$output"
+  refute grep -qF "Sync engine start requested" <<<"$output"
+}
+
+@test "remote sync start under agmsgd mode says why agmsgd cannot run here" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_OFFER='agmsgd=unavailable reason=agmsgd needs Node 22.13 or newer with node:sqlite, and none was found' \
+    run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -ne 0 ]
+  grep -qF "agmsgd is not running, so agmsgd is not syncing team 'testteam'." <<<"$output"
+  grep -qF "remote.sh sync mode standalone" <<<"$output"
+  grep -qF "  why: agmsgd needs Node 22.13 or newer with node:sqlite, and none was found" <<<"$output"
+}
+
+@test "remote sync start under agmsgd mode adds no reason when agmsgd could run" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_OFFER='agmsgd=available' run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -ne 0 ]
+  refute grep -qF "  why:" <<<"$output"
+}
+
+@test "remote connect under agmsgd mode with agmsgd running starts nothing here" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
+  AGMSG_TEST_DAEMON_HEALTH=ready run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  grep -qF "agmsgd runs the engine for 'testteam'; nothing was started here" <<<"$output"
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+# The pid the engine of a team holds, empty when it has none.
+engine_pid_of() { cat "$TEST_SKILL_DIR/run/remote-sync.$1.pid" 2>/dev/null || true; }
+
+@test "connect --sync fetch on a team whose engine is running stops that engine before it reports fetch" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  local pid
+  pid="$(engine_pid_of testteam)"
+  [ -n "$pid" ]
+  kill -0 "$pid"
+
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "nothing runs in the background" <<<"$output"
+  # Not "gone from the pidfile": the process itself has ended.
+  wait_for_pid_exit "$pid"
+  [ "$(head -n 1 "$(mode_file testteam)")" = "fetch" ]
+}
+
+@test "sync-mode fetch stops a running engine, and a start that races it finds the mode already fetch" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  local pid
+  pid="$(engine_pid_of testteam)"
+  [ -n "$pid" ]
+  run bash "$SCRIPTS/remote.sh" sync-mode testteam fetch
+  [ "$status" -eq 0 ]
+  wait_for_pid_exit "$pid"
+  # Whatever asks for an engine now is told it syncs on demand, and none starts.
+  run bash "$SCRIPTS/remote.sh" sync start testteam
+  [ "$status" -eq 0 ]
+  [ "$output" = "Team 'testteam' syncs on demand; nothing runs in the background." ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ] || wait_for_pid_exit "$(engine_pid_of testteam)"
+}
+
+@test "a sync mode record that cannot be written fails, and starts nothing, on connect, pull and sync-mode" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  mkdir "$(mode_file testteam)"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -ne 0 ]
+  grep -qF "not a regular file" <<<"$output"
+  grep -qF "nothing was started" <<<"$output"
+  [ -z "$(engine_pid_of testteam)" ]
+  [ -d "$(mode_file testteam)" ]
+  # No stray temporary file was moved into the directory.
+  [ -z "$(ls -A "$(mode_file testteam)")" ]
+
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_CIPHER_PROFILE=none
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  seed_roster_snapshot 5
+  mkdir "$(mode_file blocked)"
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch blocked
+  [ "$status" -ne 0 ]
+  grep -qF "nothing was started" <<<"$output"
+  [ -z "$(engine_pid_of blocked)" ]
+}
+
+@test "sync autostart skips a fetch team without starting any process for it" {
+  # shellcheck disable=SC1091
+  . "$SCRIPTS/lib/sync-autostart.sh"
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'fetch\nfrom-now\n' > "$(mode_file ondemand)"
+  local fake="$TEST_SKILL_DIR/scripts/remote.sh" calls="$BATS_TEST_TMPDIR/calls"
+  cp "$fake" "$fake.real"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s"\n' "$calls" > "$fake"
+  chmod +x "$fake"
+  run agmsg_sync_autostart "$fake" ondemand
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ ! -s "$calls" ]
+  mv -f "$fake.real" "$fake"
+}
+
+# --- remote.sh fetch, and send/inbox on a team that syncs on demand ----------
+
+# A process is signalled only when its CURRENT command line still names what only
+# this test started (its own absolute script path): a pid read from a variable may
+# have been reused by something else since. Fails the test when it is not ours.
+signal_ours() {
+  local signal="$1" pid="$2" cmdline fragment; shift 2
+  # shellcheck disable=SC1091
+  . "$SCRIPTS/lib/compat.sh"
+  cmdline="$(compat_get_cmdline "$pid" 2>/dev/null || true)"
+  for fragment in "$@"; do
+    case "$cmdline" in
+      *"$fragment"*) ;;
+      *) echo "refusing to signal pid $pid: its command line does not name $fragment" >&2; return 1 ;;
+    esac
+  done
+  kill "-$signal" "$pid"
+}
+mock_signal() { signal_ours "$1" "$MOCK_SERVER_PID" "$BATS_TEST_DIRNAME/helpers/mock_remote_server.py"; }
+
+
+# A connected team that syncs on demand, with a second member to talk to.
+fetch_team() {
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --sync fetch testteam
+  [ "$status" -eq 0 ]
+}
+
+pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq '.messages | length'; }
+
+# hold_fetch_lock: a live process whose command line names `remote.sh fetch testteam`
+# holds the team's fetch lock, recorded the way the lock records it.
+hold_fetch_lock() {
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 30\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  # The holder's command line is the valid CLI form with options before the team.
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+}
+release_holder() {
+  signal_ours TERM "$HOLDER" "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  wait "$HOLDER" 2>/dev/null || true
+}
+# How many pushed messages carry this text (a cipher "none" blob is the base64 of its JSON).
+pushed_with() {
+  curl -sS "$ENDPOINT/_test/pushed" |
+    jq --arg text "$1" '[.messages[] | select((.envelope.blob | @base64d | fromjson | .body? // "") == $text)] | length'
+}
+
+@test "remote fetch: one round trip sends what is queued and says so" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam alice bob "queued before the fetch" --force >/dev/null || true
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "Fetched team 'testteam'" <<<"$output"
+  [ "$(pushed_count)" -ge 1 ]
+  # Nothing is left behind: no lock file, no engine.
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote fetch: on a server that lists roster-snapshot the round trip checks the snapshot and says nothing when it is current" {
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  fetch_team
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "Fetched team 'testteam'" <<<"$output"
+  [ "${output#*"could not be checked"}" = "$output" ]
+}
+
+@test "remote fetch: a team that syncs continuously is refused with the way out" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 2 ]
+  grep -qF "syncs continuously (engine mode)" <<<"$output"
+  grep -qF "remote.sh sync-mode testteam fetch" <<<"$output"
+}
+
+@test "remote fetch: a busy lock is stated and exits 75; a gone holder, or a pid some other command now owns, is stale and replaced" {
+  fetch_team
+  hold_fetch_lock
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 75 ]
+  grep -qF "a fetch of team 'testteam' is already running; it will deliver what arrives" <<<"$output"
+  grep -qF "This is not an error" <<<"$output"
+  [ "$(pushed_count)" -eq 0 ]
+  # The busy answer leaves the holder's lock alone.
+  grep -qF '"token":"held"' "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  release_holder
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+
+  # A live pid whose command line is not a fetch of this team (a reused pid) is stale.
+  printf 'sleep 30\n' > "$BATS_TEST_TMPDIR/decoy/other.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/other.sh" &
+  local other=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"reused","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    "$other" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  signal_ours TERM "$other" "$BATS_TEST_TMPDIR/decoy/other.sh"
+  wait "$other" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+}
+
+@test "remote fetch: a lock file that is empty or not JSON has no live holder and is replaced, never kept as busy" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run"
+  : > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  printf 'not json at all\n' > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+  # The lock is never visible half written: it is linked into place whole.
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.$$.tmp" ]
+}
+
+@test "remote fetch: a lock path that is a directory, or a symlink to one, is refused with a reason and nothing is linked inside it" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run"
+  mkdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 1 ]
+  grep -qF "is not a regular file" <<<"$output"
+  [ -z "$(ls -A "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock")" ]
+  rmdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  mkdir "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 1 ]
+  grep -qF "is not a regular file" <<<"$output"
+  [ -z "$(ls -A "$BATS_TEST_TMPDIR/elsewhere")" ]
+}
+
+@test "remote fetch: the takeover of a stale lock is refused when another taker holds the takeover directory, and a stale one is cleared" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf '{"format":1,"team":"testteam","pid":999999,"token":"old","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  mkdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 75 ]
+  grep -qF "is being started by another command" <<<"$output"
+  grep -qF '"token":"old"' "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  # A takeover directory older than 30 s is itself stale.
+  touch -t 202601010000 "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover" ]
+}
+
+@test "remote fetch: when agmsgd's own background fetch holds the team, wait for it and report what it received" {
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 2\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam","by":"agmsgd"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  printf '{"last_success_at":"2026-12-01T00:00:00Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+  ( while kill -0 "$HOLDER" 2>/dev/null; do sleep 0.2; done; printf '{"last_success_at":"2026-12-01T00:00:05Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+    printf '{"event":"fetch.summary","sent":0,"queued":0,"pulled":3}\n' >> "$TEST_SKILL_DIR/run/remote-sync.testteam.log" ) &
+  run bash "$SCRIPTS/remote.sh" fetch testteam --bound 20
+  [ "$status" -eq 0 ]
+  grep -qF "Fetched team 'testteam' by the background round trip just now: received 3 message(s)" <<<"$output"
+  wait "$HOLDER" 2>/dev/null || true
+}
+
+@test "remote fetch: agmsgd's background fetch that ends without a success is the not-an-error busy answer, exit 75" {
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 1\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam","by":"agmsgd"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  run bash "$SCRIPTS/remote.sh" fetch testteam --bound 20
+  [ "$status" -eq 75 ]
+  grep -qF "is already running; it will deliver what arrives" <<<"$output"
+  wait "$HOLDER" 2>/dev/null || true
+}
+
+@test "remote fetch: two at once run one round trip and the other says busy" {
+  fetch_team
+  mock_signal STOP
+  bash "$SCRIPTS/remote.sh" fetch testteam --bound 6 >"$BATS_TEST_TMPDIR/first.out" 2>&1 &
+  local first=$!
+  wait_for_file_contains "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" 'token'
+  run bash "$SCRIPTS/remote.sh" fetch testteam --bound 2
+  local second_status=$status
+  mock_signal CONT
+  wait "$first" || true
+  [ "$second_status" -eq 75 ]
+  grep -qF "a fetch of team 'testteam' is already running; it will deliver what arrives" <<<"$output"
+  grep -qF "This is not an error" <<<"$output"
+  # The first one's lock is gone once it finishes.
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+}
+
+@test "remote fetch: a TERM ends it with 143, no 'No such file' from the files it removed, and frees the lock" {
+  fetch_team
+  mock_signal STOP
+  bash "$SCRIPTS/remote.sh" fetch testteam --bound 20 >"$BATS_TEST_TMPDIR/term.out" 2>&1 &
+  local fetch_pid=$!
+  wait_for_file_contains "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" 'token'
+  signal_ours TERM "$fetch_pid" "$SCRIPTS/remote.sh" " fetch " || { mock_signal CONT; return 1; }
+  mock_signal CONT
+  local rc=0
+  wait "$fetch_pid" || rc=$?
+  [ "$rc" -eq 143 ]
+  if grep -q "No such file" "$BATS_TEST_TMPDIR/term.out"; then return 1; fi
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+  # and the next fetch is fine
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+}
+
+@test "send on a fetch team says on the server only when the server acknowledged it" {
+  fetch_team
+  run bash "$SCRIPTS/send.sh" testteam alice bob "to the server"
+  [ "$status" -eq 0 ]
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  [ "$(pushed_with "to the server")" -eq 1 ]
+}
+
+@test "send on a fetch team says queued, with the reason, when the server cannot be reached" {
+  fetch_team
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/send.sh" testteam alice bob "while the server is down"
+  [ "$status" -eq 0 ]
+  grep -qF "Stored for bob in team testteam: queued on this machine, not sent yet:" <<<"$output"
+  [ "${output#*"(on the server)"}" = "$output" ]
+  # The message is stored here and nothing was lost.
+  # shellcheck disable=SC1091
+  source "$SCRIPTS/lib/storage.sh"
+  agmsg_storage_load
+  storage_history testteam | grep -qF "while the server is down"
+  # No address in the reason.
+  [ "${output#*"agsy_"}" = "$output" ]
+}
+
+@test "send on a fetch team is queued, not sent, while another fetch holds the team" {
+  fetch_team
+  hold_fetch_lock
+  AGMSG_SEND_FETCH_SECONDS=2 run bash "$SCRIPTS/send.sh" testteam alice bob "behind a busy fetch"
+  release_holder
+  [ "$status" -eq 0 ]
+  grep -qF "queued on this machine, not sent yet: another fetch of this team is running" <<<"$output"
+  [ "${output#*"(on the server)"}" = "$output" ]
+}
+
+@test "send on a fetch team waits for a running fetch that ends within its bound, then sends" {
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 2\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  AGMSG_SEND_FETCH_SECONDS=8 run bash "$SCRIPTS/send.sh" testteam alice bob "after the other fetch"
+  wait "$HOLDER" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  grep -qF "(on the server)" <<<"$output"
+  [ "$(pushed_with "after the other fetch")" -eq 1 ]
+}
+
+@test "send on a fetch team does not wait on a lock whose holder is gone" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf '{"format":1,"team":"testteam","pid":999999,"token":"stale","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  SECONDS=0
+  AGMSG_SEND_FETCH_SECONDS=8 run bash "$SCRIPTS/send.sh" testteam alice bob "past a stale lock"
+  [ "$status" -eq 0 ]
+  grep -qF "(on the server)" <<<"$output"
+  [ "$SECONDS" -lt 6 ]
+}
+
+@test "inbox on a fetch team behind a busy fetch shows what it has with the stated line" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "already here" >/dev/null
+  hold_fetch_lock
+  AGMSG_INBOX_FETCH_SECONDS=2 run bash "$SCRIPTS/inbox.sh" testteam alice
+  release_holder
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server (another fetch of this team is running)" <<<"$output"
+  grep -qF "already here" <<<"$output"
+}
+
+@test "inbox on a fetch team with nothing unread still says it could not reach the server" {
+  fetch_team
+  hold_fetch_lock
+  AGMSG_INBOX_FETCH_SECONDS=2 run bash "$SCRIPTS/inbox.sh" testteam alice
+  release_holder
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server (another fetch of this team is running)" <<<"$output"
+  grep -qF "No new messages." <<<"$output"
+}
+
+@test "inbox on a fetch team fetches first, and shows what it had with one line when the server is unreachable" {
+  fetch_team
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  [ "${output#*"could not reach the server"}" = "$output" ]
+
+  # A message for alice already on this machine, then the server goes away.
+  bash "$SCRIPTS/send.sh" testteam bob alice "left here earlier" >/dev/null
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server" <<<"$output"
+  grep -qE "showing what this machine had at [0-9]{4}-[0-9]{2}-[0-9]{2}T" <<<"$output"
+  grep -qF "left here earlier" <<<"$output"
+}
+
+@test "inbox --quiet on a fetch team reads only what this machine has" {
+  fetch_team
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/inbox.sh" testteam alice --quiet
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "send and inbox on an engine team do not fetch" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b >/dev/null
+  run bash "$SCRIPTS/send.sh" testteam alice bob "engine team"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Sent to bob in team testteam" ]
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "${output#*"could not reach the server"}" = "$output" ]
+}
+
+@test "inbox and send on a fetch team stop waiting at their bound when the server does not answer" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "held on this machine" >/dev/null
+  # A stopped server accepts the connection and never answers.
+  mock_signal STOP
+  local started=$SECONDS
+  AGMSG_INBOX_FETCH_SECONDS=1 run bash "$SCRIPTS/inbox.sh" testteam alice
+  mock_signal CONT
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server (timed out after 1 s (bound 1 s))" <<<"$output"
+  grep -qF "held on this machine" <<<"$output"
+  [ $((SECONDS - started)) -lt 10 ]
+
+  mock_signal STOP
+  started=$SECONDS
+  AGMSG_SEND_FETCH_SECONDS=1 run bash "$SCRIPTS/send.sh" testteam alice bob "sent into a stopped server"
+  mock_signal CONT
+  [ "$status" -eq 0 ]
+  grep -qF "queued on this machine, not sent yet: timed out after 1 s (bound 1 s)" <<<"$output"
+  [ $((SECONDS - started)) -lt 10 ]
+  # The lock a timed-out round trip held is gone.
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
+}
+
+@test "a slow server: a terminal install keeps the short inbox bound and says it timed out; a host nobody waits at (dots) takes the longer one and completes" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/response-delay?value=2" >/dev/null
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  grep -qF "could not reach the server (timed out after 5 s (bound 5 s))" <<<"$output"
+  printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  [ "$status" -eq 0 ]
+  refute grep -qF "could not reach the server" <<<"$output"
+  # the round trip's length is recorded and said
+  run bash "$SCRIPTS/remote.sh" status testteam
+  grep -qE 'last round trip took [0-9]+ s' <<<"$output"
+}
+
+@test "a fetch that cannot reach the server says why: the cause code follows 'fetch failed', never an address" {
+  fetch_team
+  kill "$MOCK_SERVER_PID"; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -ne 0 ]
+  grep -qF "fetch failed (ECONNREFUSED)" <<<"$output"
+  refute grep -qF "$ENDPOINT" <<<"$output"
+}
+
+@test "status --json: the endpoint is scheme, host and port only, as in the text status" {
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  bash "$SCRIPTS/remote.sh" disconnect testteam
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" updated
+  updated="$(jq '.remote_binding.endpoint = "http://user:pw@127.0.0.1:1/t/path-part/x?q=1#frag"' "$cfg")"
+  printf '%s' "$updated" > "$cfg"
+  run bash "$SCRIPTS/remote.sh" status testteam --json
+  [ "$status" -eq 0 ]
+  [ "$(sqlite_mem "SELECT json_extract('$(echo "$output" | sed "s/'/''/g")', '\$.endpoint');")" = "http://127.0.0.1:1" ]
+  refute grep -Fq 'path-part' <<<"$output"
+  refute grep -Fq 'user:pw' <<<"$output"
+  refute grep -Fq 'q=1' <<<"$output"
+  run bash "$SCRIPTS/remote.sh" status --json
+  [ "$status" -eq 0 ]
+  refute grep -Fq 'path-part' <<<"$output"
 }

@@ -194,8 +194,9 @@ _sqlite_sync_require_jq_binary() {
   esac
   if ! command -v jq >/dev/null 2>&1; then
     # Not cached: jq showing up later (PATH fixed, disk back) must be re-probed,
-    # not stuck behind a stale "no".
-    _sqlite_sync_jq_binary_probe_error "jq was not found on PATH"
+    # not stuck behind a stale "no". Said as what it is -- jq is missing --
+    # not as a failed check of a jq feature, which is what this used to say.
+    echo "agmsg: jq is not installed; remote sync needs it to apply and send messages. Install jq (brew install jq, sudo apt install jq, or winget install jqlang.jq), then retry." >&2
     return 1
   fi
   # ONE jq INVOCATION. ONE ATTEMPT CLASSIFIED, NEVER TWO JUDGED AS IF THEY
@@ -712,7 +713,10 @@ _sqlite_sync_rewind_to_legacy() {
              COALESCE((SELECT MIN(seq)-1 FROM events
                         WHERE type='message_sent' AND team='$tl' AND seq<0),
                       push_cursor))
-     WHERE local_team='$tl';" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
+     WHERE local_team='$tl'
+       AND NOT EXISTS (SELECT 1 FROM storage_metadata
+                        WHERE key='sync_start_after:'||server_instance_id||':'||
+                                  remote_team_id||':'||protocol_version);" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
 }
 
 _sqlite_sync_ensure_binding() {
@@ -721,6 +725,148 @@ _sqlite_sync_ensure_binding() {
     (local_team,server_instance_id,remote_team_id,protocol_version,driver_generation)
     VALUES('$(_sqlite_lit "$team")','$server','$remote',$protocol,'$generation');" \
     >/dev/null 2>&1
+}
+
+# The highest local message position this team holds, as a decimal (0 when it
+# has none). Read before a connection is approved, so that "start from now" can
+# mean "from the moment the command began" and not "from the moment the
+# approval arrived": a message written while the user is still approving is
+# newer than the command and is sent.
+storage_sync_history_position() {
+  local team="$1" db tl pos
+  _sqlite_sync_schema "$team" || return $?
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  pos="$(agmsg_sqlite "$db" "SELECT COALESCE(MAX(seq),0) FROM events
+          WHERE type='message_sent' AND team='$tl';" 2>/dev/null)" || { _sqlite_sync_why; return 13; }
+  case "$pos" in ''|*[!0-9-]*) _sqlite_sync_why; return 13 ;; esac
+  printf '%s\n' "$pos"
+}
+
+# Where this binding's local history begins, for `history --before`: the
+# transport cursor, the lowest server sequence this machine holds (pulled or
+# pushed, importable or quarantined) with the date it carries, and the lowest
+# sequence an earlier --before already fetched. A page of older history can land
+# only roster or key events, which are not stored as messages, so the held
+# minimum alone would not move and the next --before would ask for the same
+# page; the marker is what lets it walk back.
+storage_sync_history_bound() {
+  local team="$1" server="$2" remote="$3" protocol="$4" generation tl out key db tables empty
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  # Read only, and without the schema pass every writing operation makes: a store
+  # that was never synced has no history to report, and says so.
+  empty='{"type":"sync_history_bound","transport_cursor":"0","held_low":null,"held_low_at":null,"marker":null}'
+  db="$(_sqlite_db "$team")"
+  if [ ! -f "$db" ]; then printf '%s\n' "$empty"; return 0; fi
+  tables=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
+    ('sync_store_metadata','sync_bindings','sync_messages','sync_quarantine','events','storage_metadata');" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  if [ "$tables" != 6 ]; then printf '%s\n' "$empty"; return 0; fi
+  generation=$(agmsg_sqlite "$db" "SELECT generation FROM sync_store_metadata WHERE singleton=1;" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  [ -n "$generation" ] || { printf '%s\n' "$empty"; return 0; }
+  generation="$(_sqlite_lit "$generation")"
+  tl="$(_sqlite_lit "$team")"; key="sync_history_low:$server:$remote:$protocol"
+  out=$(_sqlite_data "$team" "SELECT json_object('type','sync_history_bound',
+      'transport_cursor',COALESCE((SELECT transport_cursor FROM sync_bindings
+         WHERE local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
+           AND protocol_version=$protocol AND driver_generation='$generation'),'0'),
+      'held_low',(SELECT CAST(MIN(CAST(q AS INTEGER)) AS TEXT) FROM (
+         SELECT server_seq AS q FROM sync_messages WHERE local_team='$tl'
+           AND server_instance_id='$server' AND remote_team_id='$remote' AND protocol_version=$protocol
+         UNION ALL
+         SELECT server_seq FROM sync_quarantine WHERE local_team='$tl'
+           AND server_instance_id='$server' AND remote_team_id='$remote' AND protocol_version=$protocol)),
+      'held_low_at',(SELECT x.at FROM (
+         SELECT CAST(m.server_seq AS INTEGER) AS q, e.at AS at FROM sync_messages m
+           JOIN events e ON e.id=m.local_id
+          WHERE m.local_team='$tl' AND m.server_instance_id='$server'
+            AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
+         UNION ALL
+         SELECT CAST(server_seq AS INTEGER), server_received_at FROM sync_quarantine
+          WHERE local_team='$tl' AND server_instance_id='$server'
+            AND remote_team_id='$remote' AND protocol_version=$protocol
+         ORDER BY 1 LIMIT 1) x),
+      'marker',(SELECT value FROM storage_metadata WHERE key='$key'));") || { _sqlite_sync_why; return 13; }
+  [ -n "$out" ] || { _sqlite_sync_why; return 13; }
+  printf '%s\n' "$out"
+}
+
+# The messages this machine holds for server sequences <from>..<through>, as the
+# same JSON rows storage_history prints (optionally only those to or from
+# <agent>), so a listing can show a page that history --before just fetched
+# whatever the usual window is. Read only.
+storage_sync_history_range() {
+  local team="$1" from="$2" through="$3" agent="${4:-}" tl al afilter=""
+  case "$from:$through" in *[!0-9:]*|:*|*:) _sqlite_sync_why; return 13 ;; esac
+  [ -f "$(_sqlite_db "$team")" ] || return 0
+  tl="$(_sqlite_lit "$team")"
+  if [ -n "$agent" ]; then al="$(_sqlite_lit "$agent")"; afilter="AND (e.to_agent='$al' OR e.from_agent='$al')"; fi
+  _sqlite_data "$team" "SELECT json_object('type','message_sent','id',e.id,'team',e.team,
+      'from',e.from_agent,'to',e.to_agent,'body',e.body,'at',e.at)
+    FROM sync_messages m JOIN events e ON e.id=m.local_id
+    WHERE m.local_team='$tl' AND e.type='message_sent' AND e.team='$tl' $afilter
+      AND CAST(m.server_seq AS INTEGER) BETWEEN $from AND $through
+    ORDER BY CAST(m.server_seq AS INTEGER);" || { _sqlite_sync_why; return 13; }
+}
+
+# How many local messages this binding has not got onto the server yet: the ones
+# its next push would send. Read only -- no schema is created or changed -- so a
+# status call can ask. Prints {"type":"sync_queued_count","queued":N}, or
+# "queued":null when the store or this binding does not exist yet (nothing has
+# synced, so there is no cursor to count from).
+storage_sync_queued_count() {
+  local team="$1" server="$2" remote="$3" protocol="$4" db tl generation count tables
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  if [ ! -f "$db" ]; then printf '%s\n' '{"type":"sync_queued_count","queued":null}'; return 0; fi
+  tables=$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+    AND name IN ('sync_store_metadata','sync_bindings','sync_messages','events');" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  if [ "$tables" != 4 ]; then printf '%s\n' '{"type":"sync_queued_count","queued":null}'; return 0; fi
+  generation=$(agmsg_sqlite "$db" "SELECT generation FROM sync_store_metadata WHERE singleton=1;" \
+    2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  [ -n "$generation" ] || { printf '%s\n' '{"type":"sync_queued_count","queued":null}'; return 0; }
+  count=$(agmsg_sqlite "$db" "SELECT CASE WHEN EXISTS(SELECT 1 FROM sync_bindings b
+      WHERE b.local_team='$tl' AND b.server_instance_id='$server' AND b.remote_team_id='$remote'
+        AND b.protocol_version=$protocol AND b.driver_generation='$(_sqlite_lit "$generation")')
+    THEN (SELECT COUNT(*) FROM events e
+      JOIN sync_bindings b ON b.local_team='$tl' AND b.server_instance_id='$server'
+       AND b.remote_team_id='$remote' AND b.protocol_version=$protocol
+       AND b.driver_generation='$(_sqlite_lit "$generation")'
+      LEFT JOIN sync_messages m ON m.local_team=b.local_team
+       AND m.server_instance_id=b.server_instance_id AND m.remote_team_id=b.remote_team_id
+       AND m.protocol_version=b.protocol_version AND m.driver_generation=b.driver_generation
+       AND m.local_position=e.seq
+      WHERE e.type='message_sent' AND e.team='$tl' AND e.seq>b.push_cursor AND m.server_seq IS NULL)
+    ELSE -1 END;" 2>/dev/null | LC_ALL=C tr -d '\r') || { _sqlite_sync_why; return 13; }
+  case "$count" in
+    -1) printf '%s\n' '{"type":"sync_queued_count","queued":null}' ;;
+    ''|*[!0-9]*) _sqlite_sync_why; return 13 ;;
+    *) printf '{"type":"sync_queued_count","queued":%s}\n' "$count" ;;
+  esac
+}
+
+# Starts this binding's push after <position>: every local message at or before
+# it is left out of what this binding sends, and stays local. The position is
+# recorded under the binding so that the legacy-history rewind in prepare does
+# not lower the cursor back over it. Idempotent; a position can only be moved
+# forward, never back, because moving it back would resend what the caller
+# asked not to send.
+storage_sync_start_after() {
+  local team="$1" server="$2" remote="$3" protocol="$4" position="$5" generation db tl
+  _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
+  case "$position" in ''|*[!0-9-]*|-|*?-*) _sqlite_sync_why; return 13 ;; esac
+  _sqlite_sync_schema "$team" || return $?
+  generation=$(_sqlite_sync_generation "$team") || { _sqlite_sync_why; return 13; }
+  _sqlite_sync_ensure_binding "$team" "$server" "$remote" "$protocol" "$generation" || { _sqlite_sync_why; return 13; }
+  db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
+  agmsg_sqlite "$db" "
+    INSERT OR REPLACE INTO storage_metadata(key,value)
+      VALUES('sync_start_after:$server:$remote:$protocol','$position');
+    UPDATE sync_bindings SET push_cursor=MAX(push_cursor,$position)
+     WHERE local_team='$tl' AND server_instance_id='$server'
+       AND remote_team_id='$remote' AND protocol_version=$protocol
+       AND driver_generation='$generation';" >/dev/null 2>&1 || { _sqlite_sync_why; return 13; }
 }
 
 # One line that changes whenever storage_sync_prepare_push could find something
@@ -1250,7 +1396,7 @@ storage_sync_apply_pull() {
   _sqlite_sync_schema "$team" || return $?
   local generation db tl sql_file line type final_cursor="" corrupt=0 outcome_ids=""
   local seq wire received v cipher key_id blob status policy local_rev reason kind
-  local from to body at body_hex local_id q line_next_after jq_ok nul_flag
+  local from to body at body_hex local_id q line_next_after jq_ok nul_flag history_low final_history_low=""
   local cipher_q blob_q key_id_q received_q policy_q local_rev_q reason_q
   local from_q to_q body_q at_q body_sql
   generation=$(_sqlite_sync_generation "$team"); db="$(_sqlite_db "$team")"; tl="$(_sqlite_lit "$team")"
@@ -1313,7 +1459,8 @@ storage_sync_apply_pull() {
                  "envelope.v","envelope.cipher","envelope.key_id","envelope.blob",
                  "status","policy_revision","local_security_revision","reason",
                  "projection.kind","projection.from_agent","projection.to_agent",
-                 "projection.body","projection.created_at","projection.body_hex"];
+                 "projection.body","projection.created_at","projection.body_hex",
+                 "history_low"];
     # Only these five are payload: never used to look up or update a DIFFERENT
     # row (id/wire and server_seq are; so is type/status, indirectly, via the
     # whitelist and the fixed-literal case match). A record whose id, server
@@ -1365,6 +1512,7 @@ storage_sync_apply_pull() {
        elif $name == "projection.to_agent"     then $r.projection.to_agent // ""
        elif $name == "projection.body"         then $r.projection.body // ""
        elif $name == "projection.body_hex"     then $r.projection.body_hex // ""
+       elif $name == "history_low"             then $r.history_low // ""
        else                                         $r.projection.created_at // ""
        end) | tostring;
     [ split("\n")[] | select(length > 0) ] as $lines
@@ -1422,7 +1570,7 @@ storage_sync_apply_pull() {
       _sqlite_sync_why; return 13
     fi
     for field_name in type line_next_after seq wire received v cipher key_id blob \
-                      status policy local_rev reason kind from to body at body_hex; do
+                      status policy local_rev reason kind from to body at body_hex history_low; do
       if ! IFS= read -r -d '' "$field_name" <&3; then
         _sqlite_sync_apply_fail "record $record_index ended mid-frame at field $field_name"
         _sqlite_sync_why; return 13
@@ -1434,6 +1582,14 @@ storage_sync_apply_pull() {
       # line after the cursor line blank it.
       final_cursor="$line_next_after"
       case "$final_cursor" in ''|*[!0-9]*) _sqlite_sync_apply_fail; _sqlite_sync_why; return 13 ;; esac
+      # A page of older history says how far down it reached; it is recorded in
+      # this same transaction, so a page and its marker are written together or
+      # not at all.
+      case "$history_low" in
+        '') ;;
+        *[!0-9]*) _sqlite_sync_apply_fail; _sqlite_sync_why; return 13 ;;
+        *) final_history_low="$history_low" ;;
+      esac
       continue
     fi
     [ "$type" = sync_pull_message ] || { _sqlite_sync_apply_fail; _sqlite_sync_why; return 13; }
@@ -1674,10 +1830,17 @@ storage_sync_apply_pull() {
   exec 3<&-
   rm -f "$jq_err"; _AGMSG_SYNC_JQ_ERR=""
   [ -n "$final_cursor" ] || { _sqlite_sync_apply_fail; _sqlite_sync_why; return 13; }
-  printf "%s\n" "UPDATE sync_bindings SET transport_cursor='$final_cursor'
+  printf "%s\n" "UPDATE sync_bindings SET transport_cursor=CAST(
+      MAX(CAST(transport_cursor AS INTEGER),CAST('$final_cursor' AS INTEGER)) AS TEXT)
     WHERE local_team='$tl' AND server_instance_id='$server' AND remote_team_id='$remote'
-      AND protocol_version=$protocol AND driver_generation='$generation';
-    COMMIT;" >> "$sql_file"
+      AND protocol_version=$protocol AND driver_generation='$generation';" >> "$sql_file"
+  if [ -n "$final_history_low" ]; then
+    printf "%s\n" "INSERT INTO storage_metadata(key,value)
+        VALUES('sync_history_low:$server:$remote:$protocol','$final_history_low')
+      ON CONFLICT(key) DO UPDATE SET value=CAST(
+        MIN(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT);" >> "$sql_file"
+  fi
+  printf "%s\n" "COMMIT;" >> "$sql_file"
   # -bail, for the reason the local write path already carries it: the CLI
   # reports a statement error and keeps going, so a failure partway through this
   # batch would still reach the sync mapping, the transport cursor and the

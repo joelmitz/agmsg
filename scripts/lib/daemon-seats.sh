@@ -82,6 +82,27 @@ agmsg_daemon_seat_report() {
   source "$SKILL_DIR/scripts/lib/boot-command.sh"
   recovery="$(agmsg_actas_prompt codex '<name>')"
   driver="$(agmsg_storage_driver)" || driver=unknown
+  # A host terminal that carries no agmsgd delivery (terminal.conf host=1, delivery_modes
+  # without agmsgd, e.g. grokbot) never has a destination to record: the wake there is the
+  # host's own routine. Say that once instead of a "no destination record" line per seat.
+  local host_terminal=""
+  if source "$SKILL_DIR/scripts/lib/terminal-registry.sh" 2>/dev/null \
+     && source "$SKILL_DIR/scripts/lib/delivery-terminal.sh" 2>/dev/null; then
+    # The install-level record, or (an install from before the record existed, whose
+    # update has not written it yet) the host this process runs on, asked now.
+    agmsg_delivery_terminal codex "" 2>/dev/null || true
+    if [ -n "${DELIVERY_TERMINAL:-}" ] \
+       && [ "$(agmsg_terminal_get "$DELIVERY_TERMINAL" host 2>/dev/null || true)" = 1 ]; then
+      case " $(agmsg_terminal_delivery_modes "$DELIVERY_TERMINAL") " in
+        *" agmsgd "*) : ;;
+        *) host_terminal="$DELIVERY_TERMINAL" ;;
+      esac
+    fi
+  fi
+  if [ -n "$host_terminal" ]; then
+    [ "$action" != status ] || echo "Codex seats: this install's terminal ($host_terminal) does not use agmsgd delivery, so no seat destination is recorded or needed here"
+    return 0
+  fi
   _agmsg_daemon_seats_fetch
   if [ "$action" = status ]; then
     case "$AGMSG_SEATS_STATE" in

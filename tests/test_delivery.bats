@@ -4021,6 +4021,15 @@ JSON
   [ -f "$TEST_PROJECT/.grok/hooks/agmsg.json" ]
   grep -q "grok-session-start.sh" "$TEST_PROJECT/.grok/hooks/agmsg.json"
   grep -q "grok-stop.sh" "$TEST_PROJECT/.grok/hooks/agmsg.json"
+  grep -qF '"PreToolUse"' "$TEST_PROJECT/.grok/hooks/agmsg.json"
+  grep -qF '"StopFailure"' "$TEST_PROJECT/.grok/hooks/agmsg.json"
+  grep -qF '"SessionEnd"' "$TEST_PROJECT/.grok/hooks/agmsg.json"
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set agmsgd grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c ' begin' "$TEST_PROJECT/.grok/hooks/agmsg.json")" -eq 1 ]
+  run env GROK_HOME="$BATS_TEST_TMPDIR/grokhome" bash "$SCRIPTS/delivery.sh" set turn grok-build "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  test ! -e "$TEST_PROJECT/.grok/hooks/agmsg.json"
 }
 
 @test "delivery set agmsgd (grok-build): enables use_leader in config.toml, owned by this install" {
@@ -4983,4 +4992,18 @@ SH
   _codex_direct_bridge_run on turn
   [ -f "$GATE_LOG" ]
   refute grep -q 'agmsgd delivers notices' <<<"$GATE_OUT"
+}
+
+# --- muse (no agmsg-side hook: delivery_modes=off) ---
+
+@test "delivery muse: status is off and automatic modes are rejected" {
+  run bash "$SCRIPTS/delivery.sh" status muse "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  [ "${output#*mode: off}" != "$output" ]
+  local mode
+  for mode in turn monitor both; do
+    run bash "$SCRIPTS/delivery.sh" set "$mode" muse "$TEST_PROJECT"
+    [ "$status" -ne 0 ]
+    [ "${output#*not supported for muse}" != "$output" ]
+  done
 }

@@ -142,3 +142,12 @@ If argument is "delivery" (or its alias "mode") with nothing after it, run `~/.a
 
 For `delivery agmsgd|monitor|turn|both|off` (and the same values after the alias `mode`), run `~/.agents/skills/__SKILL_NAME__/scripts/agmsg delivery <value> --type __AGENT_TYPE__ --project "$(pwd)"` and follow its `AGMSG-DIRECTIVE` block. `agmsgd` runs `daemon enable` and records the choice (no Monitor fallback); the other values are exactly `delivery.sh set <value>`. `monitor` is always shown as `monitor (legacy)` on the choice screen, but its value stays `monitor`. Legacy `hook on` maps to `turn`; `hook off` maps to `off`.
 <!-- /agmsg:slot mode -->
+
+<!-- agmsg:slot always-on -->
+Claude Code on a claude-code-remote host (Claude Duet): `host-setup.sh` in step 5 does the host steps and prints the per-turn line for `CLAUDE.md` and the setup script to show the user.
+<!-- /agmsg:slot always-on -->
+
+<!-- agmsg:slot notice-ack -->
+
+For a live Claude Code agmsgd notice, including one folded into the current turn as a queued command, pass the nonce inside its `[agmsg:<nonce>]` prefix to each inbox command: `~/.agents/skills/__SKILL_NAME__/scripts/inbox.sh $TEAM $AGENT --notice-nonce '<nonce>'`. Use the nonce from that notice even when its inbox is already empty. For normal inbox checks, omit the flag.
+<!-- /agmsg:slot notice-ack -->
