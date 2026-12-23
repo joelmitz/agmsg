@@ -1202,3 +1202,55 @@ test('a Codex seat that leaves the roster loses its down record; a seat of an un
   assert.equal(clears.filter((key) => /^agmsgd\.seat\.test-alice-/.test(key)).length, 1, 'the departed seat record is cleared');
   assert.equal(clears.filter((key) => /^agmsgd\.seat\.other-bob-/.test(key)).length, 0, 'a seat of an unreadable team keeps its record');
 });
+
+test('a held Codex seat that saves addressable clears its blocked clock and down notice', async (t) => {
+  const { root, db, options } = executableFixture(t);
+  db.prepare('UPDATE meta SET codex_path=?, node_path=?').run(process.execPath, process.execPath);
+  const aliceSeat = { team: 'test', agent: 'alice', teamConfig: { agents: { alice: { registrations: [{ type: 'codex', project: root }] } } } };
+  let clock = 1_000;
+  let queueCalls = 0;
+  let queueResult = { kind: 'archived', reason: 'thread_archived', started: true };
+  let project = root;
+  const sets = [];
+  const clears = [];
+  const channel = createCodexQueueChannel({
+    ...options,
+    now: () => clock,
+    downAfterMs: 120_000,
+    listSeats: () => ({ state: 'ok', seats: [aliceSeat], skipped: [] }),
+    readSession: () => ({ state: 'present', record: { team: 'test', agent: 'alice', type: 'codex', project, thread, codex_home: path.join(root, 'profile') } }),
+    readSnapshot: () => ({ unread: true, upTo: 1 }),
+    queue: async () => { queueCalls += 1; return queueResult; },
+    downSet: (key, state, reason, recovery) => { sets.push({ key, state, reason, recovery, at: clock }); return true; },
+    downClear: (key) => { clears.push({ key, at: clock }); return true; },
+  });
+  t.after(() => channel.stop());
+
+  // 1. archived result writes a 60s hold and records blocked at t=1_000.
+  await channel.pollOnce();
+  assert.equal(queueCalls, 1);
+  assert.equal(sets.length, 0);
+
+  // 2. While the hold is active, the id === undefined branch saves addressable,
+  //    clearing the blocked clock and any down notice record.
+  clears.length = 0;
+  clock = 30_000;
+  await channel.pollOnce();
+  assert.equal(queueCalls, 1, 'still held; queue is not called again');
+  assert.equal(clears.filter((item) => /^agmsgd\.seat\.test-alice-/.test(item.key)).length, 1, 'down notice cleared when hold saves addressable');
+
+  // 3. A subsequent blocked poll must start a fresh clock instead of reusing t=1_000.
+  project = path.join(root, '..', 'other-project');
+  clock = 100_000;
+  await channel.pollOnce();
+  assert.equal(sets.length, 0, 'blocked clock restarted after addressable hold poll');
+
+  // t=150_000 would have exceeded downAfterMs (120_000) from t=1_000, but only 50_000 since t=100_000.
+  clock = 150_000;
+  await channel.pollOnce();
+  assert.equal(sets.length, 0, 'still inside fresh downAfterMs window');
+
+  clock = 220_000;
+  await channel.pollOnce();
+  assert.equal(sets.length, 1, 'down notice written only after fresh downAfterMs elapses');
+});

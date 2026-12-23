@@ -624,7 +624,7 @@ export function createCodexQueueChannel({
     }
 
     if (id === undefined) {
-      saveSeat(book, { seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: bridge.reason });
+      saveOwnSeat({ seat, thread: record.thread, codexHome: record.codex_home, state: "addressable", reason: bridge.reason });
       return;
     }
 
