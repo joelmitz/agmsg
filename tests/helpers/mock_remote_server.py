@@ -55,6 +55,9 @@ TEAM_FEATURES = [f for f in os.environ.get("MOCK_TEAM_FEATURES", "").split(",") 
 # snapshot -- a connect that wrote one must report it rather than fail, and
 # this is how a test makes that write fail without a real storage backend.
 ROSTER_SNAPSHOT_WRITE_STATUS = os.environ.get("MOCK_ROSTER_SNAPSHOT_WRITE_STATUS", "")
+# The error code of that answer (a hosted server that keeps encrypted teams only answers a plain
+# team's snapshot with 403 e2ee_required).
+ROSTER_SNAPSHOT_WRITE_CODE = os.environ.get("MOCK_ROSTER_SNAPSHOT_WRITE_CODE") or "server-error"
 # The one roster snapshot this mock holds, team_id -> {"sequence", "epoch", "blob"}.
 ROSTER_SNAPSHOTS: dict = {}
 # Device approval: how many token polls answer "authorization_pending" before
@@ -134,6 +137,9 @@ DEVICE_TOKEN_TEAM_NAME = os.environ.get("MOCK_DEVICE_TOKEN_TEAM_NAME", "")
 # A status every request under a capability prefix (/t/<secret>/...) answers with:
 # the data side refusing an address, while the routes on the origin keep working.
 DATA_STATUS = os.environ.get("MOCK_DATA_STATUS", "")
+# GET /_test/data-status?...&tokens=current: the status answers only the tokens issued so far, so a
+# device approved afterwards (a new token) is answered normally. None: every bearer request.
+DATA_STATUS_TOKENS = None
 # "text": the data-side refusal is plain text, not JSON (a gateway or proxy page).
 DATA_BODY = os.environ.get("MOCK_DATA_BODY", "")
 # A status /v1/device/activate answers with instead of activating (empty: activate).
@@ -184,6 +190,9 @@ REVOKED_DEVICES = set()
 # GET /_test/token-status?value=<code>: /v1/token/nonce and /v1/token answer that status with no
 # body until set back to empty (a failing token exchange, not a refusal).
 TOKEN_STATUS = ""
+# GET /_test/token-fail-next?count=<n>: the next n /v1/token/nonce requests answer 503 with no body,
+# then the exchange works again (a passing failure right after an approval).
+TOKEN_FAIL_NEXT = [0]  # a list, so both handlers change it without a global statement
 AUTHZ_AUDIENCE = ""
 
 # Device resume (rc.11): proves a sign key the server already approved and
@@ -633,8 +642,10 @@ class Handler(BaseHTTPRequestHandler):
         # Python requires the declaration to precede the first mention anywhere
         # in the function — including the read in the /v1/health branch below.
         global HEALTH_TEAM_ID, CONNECT_SERVER_ID, DROP_NEXT_CONNECT, FAIL_NEXT, LAST_CLIENT_VERSION
-        global DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY
-        if DATA_STATUS and (self.via_capability or self.headers.get("Authorization", "").startswith("Bearer ")):
+        global DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY, DATA_STATUS_TOKENS
+        bearer = self.headers.get("Authorization", "")
+        if DATA_STATUS and (self.via_capability or bearer.startswith("Bearer ")) and (
+                DATA_STATUS_TOKENS is None or bearer[len("Bearer "):] in DATA_STATUS_TOKENS):
             if DATA_BODY == "text":
                 self._send_raw(int(DATA_STATUS), "denied")
             elif DATA_BODY == "not_found":
@@ -770,6 +781,10 @@ class Handler(BaseHTTPRequestHandler):
             FEATURES = [f for f in self.path.partition("?value=")[2].split(",") if f]
             self._send_json(200, {"features": FEATURES})
             return
+        if self.path.startswith("/_test/token-fail-next"):
+            TOKEN_FAIL_NEXT[0] = int(self.path.partition("?count=")[2] or "0")
+            self._send_json(200, {"count": TOKEN_FAIL_NEXT[0]})
+            return
         if self.path.startswith("/_test/token-status"):
             global TOKEN_STATUS
             TOKEN_STATUS = self.path.partition("?value=")[2]
@@ -782,8 +797,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"revoked": AUTHZ["device_id"]})
             return
         if self.path.startswith("/_test/data-status"):
-            value, _, body_kind = self.path.partition("?value=")[2].partition("&body=")
+            query = self.path.partition("?value=")[2]
+            query, _, tokens = query.partition("&tokens=")
+            value, _, body_kind = query.partition("&body=")
             DATA_STATUS, DATA_BODY = value, body_kind
+            sync_shared_device()
+            DATA_STATUS_TOKENS = set(AUTHZ["tokens"]) if tokens == "current" and value else None
             self._send_json(200, {"status": DATA_STATUS})
             return
         if self.path.startswith("/_test/activate-status"):
@@ -1285,6 +1304,10 @@ class Handler(BaseHTTPRequestHandler):
             sync_shared_device()
             self._send_json(200, answer)
             return
+        if self.path == "/v1/token/nonce" and TOKEN_FAIL_NEXT[0] > 0:
+            TOKEN_FAIL_NEXT[0] -= 1
+            self._send_raw(503, "unavailable")
+            return
         if self.path in ("/v1/token/nonce", "/v1/token") and TOKEN_STATUS:
             self._send_raw(int(TOKEN_STATUS), "unavailable")
             return
@@ -1630,7 +1653,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/roster-snapshot":
             if ROSTER_SNAPSHOT_WRITE_STATUS:
                 self._send_json(int(ROSTER_SNAPSHOT_WRITE_STATUS),
-                                 {"error": {"code": "server-error"}})
+                                 {"error": {"code": ROSTER_SNAPSHOT_WRITE_CODE}})
                 return
             try:
                 data = json.loads(raw) if raw else {}
