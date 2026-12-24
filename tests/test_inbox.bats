@@ -672,6 +672,64 @@ SCRIPT
   [ "$(unread_count alice)" -eq 1 ]
 }
 
+@test "inbox: writes status file and records notice-ack once except on mark-read failure" {
+  setup_notice_probe
+  local sf="$BATS_TEST_TMPDIR/inbox.status"
+  : > "$sf"
+
+  # Empty inbox: acks once
+  AGMSG_INBOX_STATUS_FILE="$sf" run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce empty-once
+  [ "$status" -eq 0 ]
+  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+
+  # Displayed message (local mark succeeds): status=local, acks once
+  rm -f "$TEST_NOTICE_ARGS"
+  : > "$sf"
+  bash "$SCRIPTS/send.sh" testteam bob alice "ok once" >/dev/null
+  AGMSG_INBOX_STATUS_FILE="$sf" run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce local-once
+  [ "$status" -eq 0 ]
+  [ "$(cat "$sf")" = "local" ]
+  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+
+  # Displayed message (mark fails): status=failed, exit 0, acks zero times
+  rm -f "$TEST_NOTICE_ARGS"
+  : > "$sf"
+  bash "$SCRIPTS/send.sh" testteam bob alice "fail once" >/dev/null
+  printf '\n%s\n' 'storage_mark_read_batch() { return 1; }' >> "$SCRIPTS/drivers/storage/sqlite.sh"
+  AGMSG_INBOX_STATUS_FILE="$sf" run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce fail-once
+  [ "$status" -eq 0 ]
+  [ "$(cat "$sf")" = "failed" ]
+  [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  # On-demand fetch team: confirmed and not_confirmed each write status and ack once.
+  local orig_sqlite="$BATS_TEST_TMPDIR/sqlite.sh.orig"
+  cp "$SCRIPTS/drivers/storage/sqlite.sh" "$orig_sqlite"
+  sed '/^storage_mark_read_batch() { return 1; }$/d' "$orig_sqlite" > "$SCRIPTS/drivers/storage/sqlite.sh"
+  mkdir -p "$SCRIPTS/lib"
+  cat > "$SCRIPTS/lib/fetch-team.sh" <<'SH'
+agmsg_team_syncs_on_demand() { return 0; }
+agmsg_fetch_bound() { printf '%s\n' "${2:-5}"; }
+agmsg_fetch_round() { return 0; }
+agmsg_read_flush() { return "${TEST_FLUSH_RC:-0}"; }
+SH
+
+  rm -f "$TEST_NOTICE_ARGS"
+  : > "$sf"
+  bash "$SCRIPTS/send.sh" testteam bob alice "confirmed once" >/dev/null
+  TEST_FLUSH_RC=0 AGMSG_INBOX_STATUS_FILE="$sf" run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce confirmed-once
+  [ "$status" -eq 0 ]
+  [ "$(cat "$sf")" = "confirmed" ]
+  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+
+  rm -f "$TEST_NOTICE_ARGS"
+  : > "$sf"
+  bash "$SCRIPTS/send.sh" testteam bob alice "unconfirmed once" >/dev/null
+  TEST_FLUSH_RC=1 AGMSG_INBOX_STATUS_FILE="$sf" run bash "$SCRIPTS/inbox.sh" testteam alice --notice-nonce unconfirmed-once
+  [ "$status" -eq 0 ]
+  [ "$(cat "$sf")" = "not_confirmed" ]
+  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+}
+
 @test "inbox: rejects whitespace and punctuation in a Codex notice nonce" {
   setup_notice_probe
   bash "$SCRIPTS/send.sh" testteam bob alice "still unread"

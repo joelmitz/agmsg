@@ -235,4 +235,4 @@ fi
 # not_confirmed, confirmed. A caller reads this, never the text above.
 if [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] && [ -f "$AGMSG_INBOX_STATUS_FILE" ] && [ ! -L "$AGMSG_INBOX_STATUS_FILE" ]; then printf '%s\n' "$_agmsg_mark_status" > "$AGMSG_INBOX_STATUS_FILE" 2>/dev/null || true; fi
 
-acknowledge_notice
+[ "$_agmsg_mark_status" = failed ] || acknowledge_notice
