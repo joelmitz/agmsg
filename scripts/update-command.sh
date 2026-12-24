@@ -35,6 +35,34 @@ case "${1:-}" in
   *) echo "usage: update-command.sh [--newest|--newer-only]" >&2; exit 2 ;;
 esac
 
+raw_version=""
+[ -f "$SKILL_DIR/VERSION" ] && IFS= read -r raw_version < "$SKILL_DIR/VERSION"
+raw_version="${raw_version%$'\r'}"
+# Source builds carry git-describe provenance (-<n>-g<hash>) or -dirty, so they are not
+# published npm versions. Never ask npm or print an npm update command for them.
+is_source_build=0
+case "$raw_version" in
+  *-dirty) is_source_build=1 ;;
+  *-[0-9]*-g[0-9a-f]*)
+    _prov="${raw_version##*-g}"
+    _rest="${raw_version%-g*}"
+    _count="${_rest##*-}"
+    case "$_count" in
+      ''|*[!0-9]*) ;;
+      *)
+        case "$_prov" in
+          ''|*[!0-9a-f]*) ;;
+          *) is_source_build=1 ;;
+        esac ;;
+    esac ;;
+esac
+if [ "$is_source_build" -eq 1 ]; then
+  if [ "$newer_only" -eq 0 ]; then
+    echo "agmsg: this install was built from source ($raw_version); update it by running install.sh --update from that clone." >&2
+  fi
+  exit 3
+fi
+
 repair="$(agmsg_update_command "$SKILL_DIR")"
 case "$repair" in
   *agmsg@latest*) [ "$newer_only" -eq 1 ] || { printf '%s\n' "$repair"; exit 0; } ;;

@@ -123,3 +123,42 @@ SH
   NPM_NEXT=1.11.0-rc.2 NPM_LATEST=1.9.6 run bash "$SKILL/scripts/update-command.sh" --newer-only
   [ "$status" -eq 0 ]; [ "$output" = "npx -y agmsg@latest install --update" ]
 }
+
+@test "a source build with git-describe provenance or -dirty never asks npm or prints an npm update command" {
+  local v out_file err_file rc
+  out_file="$BATS_TEST_TMPDIR/upd.out"
+  err_file="$BATS_TEST_TMPDIR/upd.err"
+  for v in v1.11.0-rc.1-30-gabcdef0 v1.9.6-5-g1234567 1.11.0-rc.1-dirty; do
+    rm -f "$BATS_TEST_TMPDIR/npm.calls" "$out_file" "$err_file"
+    echo "$v" > "$SKILL/VERSION"
+
+    rc=0
+    NPM_NEXT=1.11.0-rc.9 NPM_LATEST=1.11.0 bash "$SKILL/scripts/update-command.sh" --newer-only >"$out_file" 2>"$err_file" || rc=$?
+    [ "$rc" -eq 3 ]
+    [ ! -s "$out_file" ]
+    [ ! -s "$err_file" ]
+    [ ! -e "$BATS_TEST_TMPDIR/npm.calls" ]
+
+    rc=0
+    NPM_NEXT=1.11.0-rc.9 NPM_LATEST=1.11.0 bash "$SKILL/scripts/update-command.sh" --newest >"$out_file" 2>"$err_file" || rc=$?
+    [ "$rc" -eq 3 ]
+    [ ! -s "$out_file" ]
+    grep -qF "built from source ($v)" "$err_file"
+    grep -qF "install.sh --update from that clone" "$err_file"
+    [ ! -e "$BATS_TEST_TMPDIR/npm.calls" ]
+  done
+
+  # Published prerelease and stable versions keep using npm as before.
+  rm -f "$BATS_TEST_TMPDIR/npm.calls"
+  echo 1.11.0-rc.1 > "$SKILL/VERSION"
+  NPM_NEXT=1.11.0-rc.2 run bash "$SKILL/scripts/update-command.sh" --newer-only
+  [ "$status" -eq 0 ]
+  [ "$output" = "npx -y agmsg@1.11.0-rc.2 install --update" ]
+  [ -e "$BATS_TEST_TMPDIR/npm.calls" ]
+  rm -f "$BATS_TEST_TMPDIR/npm.calls"
+  echo 1.9.6 > "$SKILL/VERSION"
+  NPM_NEXT=1.11.0-rc.2 NPM_LATEST=1.9.7 run bash "$SKILL/scripts/update-command.sh" --newer-only
+  [ "$status" -eq 0 ]
+  [ "$output" = "npx -y agmsg@latest install --update" ]
+  [ -e "$BATS_TEST_TMPDIR/npm.calls" ]
+}
