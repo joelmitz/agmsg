@@ -28,3 +28,29 @@ agmsg_update_command() {   # <skill dir>
   printf 'npx -y agmsg@%s install --update' "$tag"
   [ "$name" = agmsg ] || printf ' --cmd %s' "$name"
 }
+
+# Print the raw VERSION line (without trailing CR) when it carries git-describe
+# provenance (-<n>-g<hash>) or -dirty, and return 0; otherwise return 1.
+# Shared by update-command.sh and entry.sh so source-build detection lives in one place.
+agmsg_source_build_version() {   # <skill dir>
+  local skill="${1%/}" raw="" _prov _rest _count
+  [ -f "$skill/VERSION" ] || return 1
+  IFS= read -r raw < "$skill/VERSION" || true
+  raw="${raw%$'\r'}"
+  case "$raw" in
+    *-dirty) printf '%s' "$raw"; return 0 ;;
+    *-[0-9]*-g[0-9a-f]*)
+      _prov="${raw##*-g}"
+      _rest="${raw%-g*}"
+      _count="${_rest##*-}"
+      case "$_count" in
+        ''|*[!0-9]*) return 1 ;;
+      esac
+      case "$_prov" in
+        ''|*[!0-9a-f]*) return 1 ;;
+      esac
+      printf '%s' "$raw"
+      return 0 ;;
+  esac
+  return 1
+}

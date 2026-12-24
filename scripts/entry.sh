@@ -113,7 +113,9 @@ case "${ENTRY_STATE:-}" in
   old)
     # Name a command only when npm has a newer version: reinstalling the version this machine
     # already has would change nothing and stop a live agmsgd for the length of the install.
-    if _agmsg_upd="$(bash "$SCRIPT_DIR/update-command.sh" --newer-only 2>/dev/null)" && [ -n "$_agmsg_upd" ]; then
+    if _agmsg_src="$(agmsg_source_build_version "${SCRIPT_DIR%/scripts}")"; then
+      sentence="agmsg here is too old for this server. This install was built from source ($_agmsg_src); update it by running install.sh --update from that clone."
+    elif _agmsg_upd="$(bash "$SCRIPT_DIR/update-command.sh" --newer-only 2>/dev/null)" && [ -n "$_agmsg_upd" ]; then
       sentence="agmsg here is too old for this server. Update with: $_agmsg_upd"
     else
       sentence="agmsg here is too old for this server, and no newer release is published yet (or npm could not be read). Ask again later."

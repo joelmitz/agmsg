@@ -116,6 +116,15 @@ STUB
   unlike "$output" "*install --update*"
 }
 
+@test "too old on a source build tells the owner to update from that clone" {
+  fetch_mode
+  printf 'v1.11.0-rc.1-30-gabcdef0\n' > "$TEST_SKILL_DIR/VERSION"
+  STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
+  like "${lines[0]}" "agmsg here is too old for this server. This install was built from source (v1.11.0-rc.1-30-gabcdef0); update it by running install.sh --update from that clone."
+  unlike "$output" "*no newer release is published yet*"
+  unlike "$output" "*npx*"
+}
+
 @test "a round trip that hit its bound says it could not check, never nothing waiting" {
   fetch_mode
   STUB_RC=14 STUB_ERR="timed out" entry testteam alice
