@@ -3106,6 +3106,277 @@ PY_BIND
   [ "$pushed_cipher" = "age-v1" ]
 }
 
+@test "remote unlock on a --sync fetch own-key team: a catch-up failure says the real reason and heals on the next fetch" {
+  skip_if_no_age
+
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam >/dev/null
+  local source_cfg bundle key_id recipient team_id snapshot digest blob
+  source_cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  snapshot="$TEST_SKILL_DIR/handed-snapshot.json"
+  bundle="$TEST_SKILL_DIR/handed-bundle.json"
+  bash "$SCRIPTS/key.sh" show testteam --snapshot --out "$snapshot" 2>/dev/null
+  bash "$SCRIPTS/key.sh" handoff testteam --out "$bundle" >/dev/null 2>&1
+  key_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.key_id');")"
+  recipient="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.recipient');")"
+  team_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.team_id');")"
+  digest="$(shasum -a 256 "$snapshot" | awk '{print $1}')"
+
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    process.stdout.write(sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: "0", cipher: "age-v1",
+      keyId: process.argv[3], recipients: [process.argv[4]],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "0",
+        members: [{ member_id: "018f3f7e-4444-7000-8000-000000000001", name: "member-1" }] },
+    }));
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$team_id" "$key_id" "$recipient")"
+
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
+
+  MOCK_PULL_TEAM_ID="$team_id"
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" '{sequence: "0", epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+
+  PEER_SKILL_DIR="$(mktemp -d)"
+  export PEER_SKILL_DIR
+  mkdir -p "$PEER_SKILL_DIR"/{scripts,db,teams}
+  cp -R "$BATS_TEST_DIRNAME"/../scripts/. "$PEER_SKILL_DIR/scripts/"
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.sh
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.js 2>/dev/null || true
+  chmod +x "$PEER_SKILL_DIR/scripts/drivers/types/codex/"*.sh 2>/dev/null || true
+  bash "$PEER_SKILL_DIR/scripts/internal/init-db.sh"
+  local peer_scripts="$PEER_SKILL_DIR/scripts"
+
+  run bash "$peer_scripts/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$team_id" --sync fetch testteam
+  [ "$status" -eq 0 ]
+  grep -qF "key is not installed yet" <<<"$output"
+
+  # Arm one, and only one, failure of the roster-snapshot read this own-key
+  # team's unlock depends on -- the retry below must not need a second one.
+  run curl -sS "$ENDPOINT/_test/roster-snapshot-fail-next?count=1"
+  [ "$status" -eq 0 ]
+
+  run bash "$peer_scripts/remote.sh" unlock testteam --bundle "$bundle" --confirm-digest "$digest"
+  [ "$status" -ne 0 ]
+  # The real reason, not a blanket connectivity guess: the server WAS reached,
+  # and said so (a 503 from the armed failure), which is not "the server is
+  # unreachable" and must not be reported as that.
+  refute grep -qF "once the server is reachable" <<<"$output"
+  grep -qF "retries it by itself" <<<"$output"
+  # The key import, the one part of unlock that already succeeded, is not
+  # undone by the later catch-up failure.
+  [ "$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$PEER_SKILL_DIR/teams/testteam/config.json")') AS TEXT), '\$.remote_key.current.key_id');")" = "$key_id" ]
+  [ -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+
+  # The next fetch -- not a second manual unlock -- retries it, and this time
+  # nothing is armed to fail.
+  run bash "$peer_scripts/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+  [ "$(sqlite_mem "SELECT COUNT(*) FROM json_each(
+      json_extract(readfile('$(rf "$PEER_SKILL_DIR/teams/testteam/config.json")'), '\$.agents'));")" -eq 1 ]
+}
+
+@test "remote unlock on a --sync fetch own-key team: a catch-up failure says so plainly when the owed marker itself cannot be recorded" {
+  skip_if_no_age
+
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam >/dev/null
+  local source_cfg bundle key_id recipient team_id snapshot digest blob
+  source_cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  snapshot="$TEST_SKILL_DIR/handed-snapshot.json"
+  bundle="$TEST_SKILL_DIR/handed-bundle.json"
+  bash "$SCRIPTS/key.sh" show testteam --snapshot --out "$snapshot" 2>/dev/null
+  bash "$SCRIPTS/key.sh" handoff testteam --out "$bundle" >/dev/null 2>&1
+  key_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.key_id');")"
+  recipient="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.recipient');")"
+  team_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.team_id');")"
+  digest="$(shasum -a 256 "$snapshot" | awk '{print $1}')"
+
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    process.stdout.write(sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: "0", cipher: "age-v1",
+      keyId: process.argv[3], recipients: [process.argv[4]],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "0",
+        members: [{ member_id: "018f3f7e-4444-7000-8000-000000000001", name: "member-1" }] },
+    }));
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$team_id" "$key_id" "$recipient")"
+
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
+
+  MOCK_PULL_TEAM_ID="$team_id"
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" '{sequence: "0", epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+
+  PEER_SKILL_DIR="$(mktemp -d)"
+  export PEER_SKILL_DIR
+  mkdir -p "$PEER_SKILL_DIR"/{scripts,db,teams}
+  cp -R "$BATS_TEST_DIRNAME"/../scripts/. "$PEER_SKILL_DIR/scripts/"
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.sh
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.js 2>/dev/null || true
+  chmod +x "$PEER_SKILL_DIR/scripts/drivers/types/codex/"*.sh 2>/dev/null || true
+  bash "$PEER_SKILL_DIR/scripts/internal/init-db.sh"
+  local peer_scripts="$PEER_SKILL_DIR/scripts"
+
+  run bash "$peer_scripts/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$team_id" --sync fetch testteam
+  [ "$status" -eq 0 ]
+
+  run curl -sS "$ENDPOINT/_test/roster-snapshot-fail-next?count=1"
+  [ "$status" -eq 0 ]
+
+  # The marker's own path, pre-created as a directory: ": > file" cannot write
+  # into it, so the marker write genuinely fails -- without touching
+  # permissions on run/ as a whole, which unlock also uses for other things.
+  mkdir -p "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed"
+
+  run bash "$peer_scripts/remote.sh" unlock testteam --bundle "$bundle" --confirm-digest "$digest"
+  [ "$status" -ne 0 ]
+  grep -qF "bringing in the roster and this member's read position failed" <<<"$output"
+  # The false promise this test exists to catch: claiming automatic retry
+  # when the thing that makes it automatic was never actually written.
+  refute grep -qF "retries it by itself" <<<"$output"
+  grep -qF "cannot be retried automatically without a place to record" <<<"$output"
+  grep -qF "unlock-catch-up --team" <<<"$output"
+
+  rmdir "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed"
+}
+
+@test "remote fetch on a --sync fetch own-key team: a still-owed catch-up does not stop the round trip itself" {
+  skip_if_no_age
+
+  bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam >/dev/null
+  local source_cfg bundle key_id recipient team_id snapshot digest blob
+  source_cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  snapshot="$TEST_SKILL_DIR/handed-snapshot.json"
+  bundle="$TEST_SKILL_DIR/handed-bundle.json"
+  bash "$SCRIPTS/key.sh" show testteam --snapshot --out "$snapshot" 2>/dev/null
+  bash "$SCRIPTS/key.sh" handoff testteam --out "$bundle" >/dev/null 2>&1
+  key_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.key_id');")"
+  recipient="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.remote_key.current.recipient');")"
+  team_id="$(sqlite_mem "SELECT json_extract(CAST(readfile('$(rf "$source_cfg")') AS TEXT), '\$.team_id');")"
+  digest="$(shasum -a 256 "$snapshot" | awk '{print $1}')"
+
+  blob="$(node -e '
+    const { pathToFileURL } = await import("node:url");
+    const { sealRosterSnapshot } = await import(pathToFileURL(process.argv[1]).href);
+    process.stdout.write(sealRosterSnapshot({
+      teamId: process.argv[2], epoch: "0", sequence: "0", cipher: "age-v1",
+      keyId: process.argv[3], recipients: [process.argv[4]],
+      maxBlobBytes: 1048576, protocolVersion: 1,
+      projection: { kind: "roster_snapshot", epoch: "0", sequence: "0",
+        members: [{ member_id: "018f3f7e-4444-7000-8000-000000000001", name: "member-1" }] },
+    }));
+  ' --input-type=module "$SCRIPTS/internal/sync-cipher.mjs" "$team_id" "$key_id" "$recipient")"
+
+  bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
+
+  MOCK_PULL_TEAM_ID="$team_id"
+  MOCK_TEAM_CIPHER_PROFILE=age-v1
+  MOCK_TEAM_FEATURES="roster-snapshot"
+  restart_mock_server
+  run curl -sS -X POST "$ENDPOINT/v1/roster-snapshot" \
+    -H "Agmsg-Team-ID: $team_id" -H "Agmsg-Protocol-Version: 1" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg blob "$blob" '{sequence: "0", epoch: 0, blob: $blob}')"
+  [ "$status" -eq 0 ]
+
+  PEER_SKILL_DIR="$(mktemp -d)"
+  export PEER_SKILL_DIR
+  mkdir -p "$PEER_SKILL_DIR"/{scripts,db,teams}
+  cp -R "$BATS_TEST_DIRNAME"/../scripts/. "$PEER_SKILL_DIR/scripts/"
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.sh
+  chmod +x "$PEER_SKILL_DIR/scripts/"*.js 2>/dev/null || true
+  chmod +x "$PEER_SKILL_DIR/scripts/drivers/types/codex/"*.sh 2>/dev/null || true
+  bash "$PEER_SKILL_DIR/scripts/internal/init-db.sh"
+  local peer_scripts="$PEER_SKILL_DIR/scripts"
+
+  run bash "$peer_scripts/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$team_id" --sync fetch testteam
+  [ "$status" -eq 0 ]
+
+  run curl -sS "$ENDPOINT/_test/roster-snapshot-fail-next?count=1"
+  [ "$status" -eq 0 ]
+  run bash "$peer_scripts/remote.sh" unlock testteam --bundle "$bundle" --confirm-digest "$digest"
+  [ "$status" -ne 0 ]
+  [ -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+
+  # Arm a SECOND failure, so the automatic retry cmd_fetch makes on this call
+  # fails too -- the catch-up is still owed going into, and coming out of,
+  # this fetch.
+  run curl -sS "$ENDPOINT/_test/roster-snapshot-fail-next?count=1"
+  [ "$status" -eq 0 ]
+
+  run bash "$peer_scripts/remote.sh" fetch testteam
+  # Neither "the round trip is fine" (0) nor "the whole fetch failed" (1): a
+  # still-owed catch-up after a still-failing retry is its own distinct exit
+  # (13), precisely so a caller can tell "the round trip ran" from "it did
+  # not" -- collapsing this to exit 1 is the bug this test pins.
+  [ "$status" -eq 13 ]
+  [ -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+  # The round trip genuinely ran: its real counts are said, the same as any
+  # other clean fetch -- a failed round trip never prints them, so this is
+  # the proof that "once" was not skipped. Only the single word "failed"
+  # must not describe it: that word is reserved for the round trip itself
+  # failing, a different fact from a gap still being owed.
+  grep -qE "Fetched team 'testteam': sent [0-9]+, received [0-9]+ message\(s\)" <<<"$output"
+  refute grep -qF "failed" <<<"$output"
+
+  # Nothing armed this time: the SAME team's next fetch, not a special
+  # command, is what finally closes the gap -- proving the round trip above
+  # did not wedge the team into needing anything but an ordinary fetch.
+  run bash "$peer_scripts/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$PEER_SKILL_DIR/run/remote-sync.testteam.catch-up-owed" ]
+}
+
+@test "remote fetch: a still-owed catch-up overrides the ordinary 'something queued' outcome too, not just a clean round" {
+  # Review finding: the owed check used to run only after blocked/unsent had
+  # already decided the exit code, so an owed catch-up alongside a queued
+  # send fell through to the ordinary exit 3 with no mention of the gap --
+  # and exit 3, unlike this fix's exit 13, is read by inbox.sh and
+  # entry-lookup.sh as "the check still counts". No age/e2ee needed: this is
+  # about cmd_fetch's own exit-code priority, so a plain pulled team with a
+  # hand-set marker and a stand-in remote-sync.sh exercise it directly.
+  MOCK_PULL_MIXED=1
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" --sync fetch ownedtest
+  [ "$status" -eq 0 ]
+
+  mkdir -p "$TEST_SKILL_DIR/run"
+  : > "$TEST_SKILL_DIR/run/remote-sync.ownedtest.catch-up-owed"
+
+  cat > "$SCRIPTS/remote-sync.sh" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  unlock-catch-up) echo "agmsg: still broken" >&2; exit 1 ;;
+  once) echo '{"event":"fetch.summary","sent":0,"queued":2,"pulled":0,"more_waiting":false}'; exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x "$SCRIPTS/remote-sync.sh"
+
+  run bash "$SCRIPTS/remote.sh" fetch ownedtest --no-keys
+  # Owed, not "just queued": the whole-round reading this test pins.
+  [ "$status" -eq 13 ]
+  grep -qF "2 still queued for the next round trip -- the roster/read-position gap from before unlock is still owed" <<<"$output"
+  refute grep -qF "failed" <<<"$output"
+}
+
 @test "remote unlock --authenticated-bundle-stdin: takes exact bytes, refuses everything else" {
   skip_if_no_age
 
@@ -4588,6 +4859,87 @@ pushed_with() {
   [ "${output#*"agsy_"}" = "$output" ]
 }
 
+@test "send on a fetch team says on the server when the server took it, even if a later step of the round trip failed" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/fail-next?route=read-state" >/dev/null
+  run bash "$SCRIPTS/send.sh" testteam alice bob "taken, then a later step failed"
+  [ "$status" -eq 0 ]
+  [ "$(pushed_with "taken, then a later step failed")" -eq 1 ]
+  grep -qF "Sent to bob in team testteam (on the server)" <<<"$output"
+  refute grep -qF "queued on this machine" <<<"$output"
+}
+
+@test "send on a fetch team says unknown, not on the server, when its own acknowledgement cannot be read" {
+  fetch_team
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/send.sh" testteam alice bob "ack unreadable"
+  [ "$status" -eq 0 ]
+  [ "$(pushed_with "ack unreadable")" -eq 1 ]
+  grep -qF "whether the server has it is unknown" <<<"$output"
+  refute grep -qF "(on the server)" <<<"$output"
+}
+
+_dot_backup_fixture() {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  printf '#!/bin/bash\necho "$*" >> "%s/dots-wake.calls"\n' "$BATS_TEST_TMPDIR" > "$SCRIPTS/dots-wake.sh"
+  rm -f "$BATS_TEST_TMPDIR/dots-wake.calls"
+}
+
+_fail_ack_lookup_shim() {
+  local real; real="$(command -v sqlite3)"
+  mkdir -p "$BATS_TEST_TMPDIR/shim"
+  cat > "$BATS_TEST_TMPDIR/shim/sqlite3" <<SHIM
+#!/bin/bash
+for a in "\$@"; do case "\$a" in *"direction='push' AND server_seq IS NOT NULL"*) exit 1 ;; esac; done
+exec "$real" "\$@"
+SHIM
+  chmod +x "$BATS_TEST_TMPDIR/shim/sqlite3"
+}
+
+@test "send on a Dot asks for a backup when the state is unknown or queued, and not when it is on the server" {
+  fetch_team
+  _dot_backup_fixture
+  run bash "$SCRIPTS/send.sh" testteam alice bob "dot confirmed"
+  [ "$status" -eq 0 ]
+  grep -qF "(on the server)" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/dots-wake.calls" ]
+
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash "$SCRIPTS/send.sh" testteam alice bob "dot unknown"
+  [ "$status" -eq 0 ]
+  grep -qF "whether the server has it is unknown" <<<"$output"
+  grep -qx -- "--after-change" "$BATS_TEST_TMPDIR/dots-wake.calls"
+
+  rm -f "$BATS_TEST_TMPDIR/dots-wake.calls"
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/send.sh" testteam alice bob "dot queued"
+  [ "$status" -eq 0 ]
+  grep -qF "queued on this machine, not sent yet:" <<<"$output"
+  grep -qx -- "--after-change" "$BATS_TEST_TMPDIR/dots-wake.calls"
+}
+
+@test "send on a fetch team does not take agmsgd's background 'nothing queued' as its own acknowledgement" {
+  # The background round trip counted nothing unsent before this message was stored,
+  # then finished while this send waited for its lock: the message is still only here.
+  fetch_team
+  mkdir -p "$BATS_TEST_TMPDIR/decoy" "$TEST_SKILL_DIR/run"
+  printf 'sleep 2\n' > "$BATS_TEST_TMPDIR/decoy/remote.sh"
+  bash "$BATS_TEST_TMPDIR/decoy/remote.sh" fetch --bound 10 testteam &
+  HOLDER=$!
+  printf '{"format":1,"team":"testteam","pid":%s,"token":"held","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam","by":"agmsgd"}\n' \
+    "$HOLDER" > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  printf '{"last_success_at":"2026-12-01T00:00:00Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+  ( while kill -0 "$HOLDER" 2>/dev/null; do sleep 0.2; done; printf '{"last_success_at":"2026-12-01T00:00:05Z"}\n' > "$TEST_SKILL_DIR/run/remote-sync.testteam.cycles.json"
+    printf '{"event":"fetch.summary","sent":0,"queued":0,"pulled":0}\n' >> "$TEST_SKILL_DIR/run/remote-sync.testteam.log" ) &
+  AGMSG_SEND_FETCH_SECONDS=20 run bash "$SCRIPTS/send.sh" testteam alice bob "stored after the background count"
+  wait "$HOLDER" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [ "$(pushed_with "stored after the background count")" -eq 0 ]
+  grep -qF "Stored for bob in team testteam: queued on this machine, not sent yet:" <<<"$output"
+  refute grep -qF "(on the server)" <<<"$output"
+}
+
 @test "send on a fetch team is queued, not sent, while another fetch holds the team" {
   fetch_team
   hold_fetch_lock
@@ -4643,7 +4995,27 @@ pushed_with() {
   release_holder
   [ "$status" -eq 0 ]
   grep -qF "could not reach the server (another fetch of this team is running)" <<<"$output"
+  # A check that did not finish never reads as "nothing new".
+  grep -qF "I could not check for new messages" <<<"$output"
+  refute grep -qF "No new messages." <<<"$output"
+}
+
+@test "inbox on a fetch team whose fetch timed out says it could not check, not that there are no new messages" {
+  fetch_team
+  mock_signal STOP
+  AGMSG_INBOX_FETCH_SECONDS=1 run bash "$SCRIPTS/inbox.sh" testteam alice
+  mock_signal CONT
+  [ "$status" -eq 0 ]
+  grep -qF "I could not check for new messages: could not reach the server (timed out after 1 s (bound 1 s))" <<<"$output"
+  refute grep -qF "No new messages." <<<"$output"
+}
+
+@test "inbox on a fetch team whose check finished and found nothing still says no new messages" {
+  fetch_team
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
   grep -qF "No new messages." <<<"$output"
+  refute grep -qF "could not check" <<<"$output"
 }
 
 @test "inbox on a fetch team fetches first, and shows what it had with one line when the server is unreachable" {
@@ -4745,4 +5117,124 @@ pushed_with() {
   run bash "$SCRIPTS/remote.sh" status --json
   [ "$status" -eq 0 ]
   refute grep -Fq 'path-part' <<<"$output"
+}
+
+# Read marks reach the server as a member's read frontier in a read-state post. Prints
+# how many members' frontiers in the LAST post are past everything an earlier post said.
+read_frontiers_advanced_in_last_post() {
+  curl -sS "$ENDPOINT/_test/read-state-posts" | jq '
+    [.posts[] | select(. != null)] as $p
+    | if ($p | length) < 2 then 0 else
+        ($p[-1].updates // []) as $last
+        | [$p[:-1][] | (.updates // [])[]] as $earlier
+        | [$last[] | . as $u
+            | select(($u.server_seq | tonumber) > ([$earlier[] | select(.member_id == $u.member_id) | (.server_seq | tonumber)] | max // -1))]
+        | length
+      end'
+}
+
+@test "inbox on a fetch team has sent the read mark to the server before it returns" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "for the read mark" >/dev/null
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  grep -qF "for the read mark" <<<"$output"
+  refute grep -qF "not confirmed to the sender" <<<"$output"
+  # Already on the server when the command returned, with no later fetch to carry it.
+  [ "$(read_frontiers_advanced_in_last_post)" -ge 1 ]
+}
+
+@test "inbox on a fetch team says the read mark is not confirmed when the round that carries it fails" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "read while the server is away" >/dev/null
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  grep -qF "read while the server is away" <<<"$output"
+  grep -qF "read here, not confirmed to the sender yet" <<<"$output"
+}
+
+@test "inbox on a fetch team with nothing unread runs one round, not two" {
+  fetch_team
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  refute grep -qF "not confirmed" <<<"$output"
+  [ "$(curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | length')" -eq 1 ]
+}
+
+@test "inbox on a fetch team sends only the read marks after showing messages: no pull, no push, no roster" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "marks only" >/dev/null
+  # Everything up to the first round of the inbox (it also pushed the message).
+  bash "$SCRIPTS/remote.sh" fetch testteam >/dev/null
+  local before; before="$(curl -sS "$ENDPOINT/_test/requests" | jq '.requests | length')"
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  grep -qF "marks only" <<<"$output"
+  # What came after the inbox's own first round: the last requests are the flush.
+  curl -sS "$ENDPOINT/_test/requests" | jq -r --argjson n "$before" '.requests[$n:] | join("\n")' > "$BATS_TEST_TMPDIR/inbox-requests"
+  grep -qxF "POST /v1/read-state/sync" "$BATS_TEST_TMPDIR/inbox-requests"
+  # After the inbox's own pull (GET /v1/messages) only read-state steps run (the first
+  # round's own and the flush's, two POSTs): no second pull, no message push, no roster.
+  local pulled_at; pulled_at="$(grep -nxF 'GET /v1/messages' "$BATS_TEST_TMPDIR/inbox-requests" | tail -1 | cut -d: -f1)"
+  tail -n +"$((pulled_at + 1))" "$BATS_TEST_TMPDIR/inbox-requests" > "$BATS_TEST_TMPDIR/after-pull"
+  refute grep -qE "/v1/messages|roster" "$BATS_TEST_TMPDIR/after-pull"
+  [ "$(grep -cxF 'POST /v1/read-state/sync' "$BATS_TEST_TMPDIR/after-pull")" -eq 2 ]
+}
+
+@test "entry.sh on a fetch team reaches the read flush: the mark is on the server before it returns" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "read through the entry" >/dev/null
+  run bash "$SCRIPTS/entry.sh" testteam alice
+  [ "$status" -eq 0 ]
+  refute grep -qF "not confirmed to the sender" <<<"$output"
+  [ "$(read_frontiers_advanced_in_last_post)" -ge 1 ]
+}
+
+# What a reader on another machine does when it shows a message: it posts its read frontier.
+other_machine_reads_everything_for() {
+  local member="$1" mid cur tid cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  mid="$(jq -r --arg m "$member" '.agents[$m].member_id' "$cfg")"
+  tid="$(jq -r '.remote_binding.remote_team_id' "$cfg")"
+  cur="$(curl -sS -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $tid" "$ENDPOINT/v1/capabilities" | jq -r '.current_seq')"
+  curl -sS -X POST -H 'Content-Type: application/json' -H 'Agmsg-Protocol-Version: 1' -H "Agmsg-Team-ID: $tid" \
+    -d "{\"updates\":[{\"member_id\":\"$mid\",\"server_seq\":\"$cur\",\"exact_wire_ids\":[]}],\"page_after\":null,\"page_limit\":1000}" \
+    "$ENDPOINT/v1/read-state/sync" >/dev/null
+}
+
+@test "history on a fetch team shows a message the recipient read elsewhere as read, with no other command in between" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam alice bob "did bob read this" >/dev/null
+  bash "$SCRIPTS/remote.sh" fetch testteam >/dev/null
+  run bash "$SCRIPTS/history.sh" testteam
+  grep -qE "● .*did bob read this" <<<"$output"
+  other_machine_reads_everything_for bob
+  run bash "$SCRIPTS/history.sh" testteam
+  [ "$status" -eq 0 ]
+  grep -qE "○ .*did bob read this" <<<"$output"
+  refute grep -qF "could not be refreshed" <<<"$output"
+}
+
+@test "history on a fetch team shows ? and says the marks could not be refreshed when the server does not answer" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam alice bob "while the server is away" >/dev/null
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash "$SCRIPTS/history.sh" testteam
+  [ "$status" -eq 0 ]
+  grep -qE "\? .*while the server is away" <<<"$output"
+  refute grep -qE "[●○] .*while the server is away" <<<"$output"
+  grep -qF "the read marks could not be refreshed from the server" <<<"$output"
+}
+
+@test "history on a team that is not synced on demand does not touch the server" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/remote.sh" sync stop testteam >/dev/null
+  bash "$SCRIPTS/join.sh" testteam bob claude-code /tmp/project-b >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice bob "engine team" >/dev/null
+  local before; before="$(curl -sS "$ENDPOINT/_test/requests" | jq '.requests | length')"
+  run bash "$SCRIPTS/history.sh" testteam
+  [ "$status" -eq 0 ]
+  grep -qE "● .*engine team" <<<"$output"
+  [ "$(curl -sS "$ENDPOINT/_test/requests" | jq '.requests | length')" -eq "$before" ]
 }
