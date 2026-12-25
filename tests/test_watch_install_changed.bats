@@ -175,6 +175,11 @@ _explain_if_missing() {   # <out-file> <pid> <needle>
   # install takes longer than that; the test has to wait it out.
   sleep 2
   chmod -x "$SCRIPTS/watch.sh"
+  # watch.sh decides "the install finished" with `[ VERSION -nt stamp ]`; bash 3.2 (macOS /bin/bash)
+  # compares whole seconds, so a VERSION written in the same second as the watcher's start stamp
+  # is not newer and the update is never seen. Cross the second boundary first (fork-local; same
+  # shape as the sleeps in the other tests of this file).
+  sleep 1.1
   printf 'new-version\n' > "$TEST_SKILL_DIR/VERSION"
 
   # Past the grace the watcher says so, once, and does NOT stop.

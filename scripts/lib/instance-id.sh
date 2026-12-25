@@ -311,6 +311,8 @@ _agmsg_pid_gone_msys() {
 _agmsg_pid_alive() {
   local pid="$1"
   _agmsg_pid_valid "$pid" || return 1
+  # Any MSYS2 environment name: the windows-latest runner's Git Bash runs with
+  # MSYSTEM=UCRT64 (Git for Windows 2.56.0.windows.2, measured 2026-10-24).
   case "${MSYSTEM:-}" in
     MINGW*|MSYS*|UCRT*|CLANG*)
       MSYS_NO_PATHCONV=1 tasklist /FI "PID eq $pid" 2>/dev/null | grep -q "$pid"

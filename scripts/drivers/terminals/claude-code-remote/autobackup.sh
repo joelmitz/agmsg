@@ -23,6 +23,8 @@ SKILL_DIR="${SKILL_DIR:-$(cd "$HERE/../../../.." && pwd)}"
 export SKILL_DIR
 # shellcheck source=../../../lib/duet-backup.sh
 source "$SKILL_DIR/scripts/lib/duet-backup.sh"
+# shellcheck source=../../../lib/instance-id.sh
+source "$SKILL_DIR/scripts/lib/instance-id.sh"
 
 STAGE=""
 LOCK_ROOT=""
@@ -96,7 +98,7 @@ _lock_take() {   # <root>
       read -r host pid nonce epoch <<<"$tok"
       now="$(date +%s)"
       if [ "$host" = "$(_host_id)" ]; then
-        case "$pid" in ''|*[!0-9]*) ;; *) kill -0 "$pid" 2>/dev/null || judged=1 ;; esac
+        case "$pid" in ''|*[!0-9]*) ;; *) _agmsg_pid_alive "$pid" || judged=1 ;; esac
       else
         case "$epoch" in ''|*[!0-9]*) ;; *) [ $((now - epoch)) -gt "$stale" ] && judged=1 ;; esac
       fi
@@ -234,17 +236,22 @@ _verify() {   # <root> <n>
 }
 
 cmd_restore() {
-  local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR")}" n bv out reasons="" first=1 seen=0
+  local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR")}" compare_ver="${2:-}" cur_ver n bv out reasons="" first=1 seen=0
+  cur_ver="$(_installed_version)"
+  case "$cur_ver" in *.*.*) ;; *) [ -z "$compare_ver" ] || cur_ver="$compare_ver" ;; esac
   root_for_gen="$root"
   EXPECTED_LOC="$(_expected_locator "$root")"
   _new_stage || { echo "cannot make a scratch directory under $(_tmp_base)" >&2; return 12; }
   for n in $(_generations); do
     seen=1
     bv="$(_manifest_get "$root/g$n.manifest" agmsg_version || true)"
-    if [ -n "$bv" ] && agmsg_version_newer "$bv" "$(_installed_version)"; then
-      echo "this backup was written by agmsg $bv; install that version or newer" >&2
-      return 11
-    fi
+    case "$bv" in
+      *.*.*)
+        if agmsg_version_newer "$bv" "$cur_ver"; then
+          echo "this backup was written by agmsg $bv; install that version or newer" >&2
+          return 11
+        fi ;;
+    esac
     if _verify "$root" "$n"; then
       if ! out="$(bash "$HERE/restore.sh" "$STAGE/payload-$n" 2>&1 >/dev/null)"; then
         echo "$(printf '%s' "$out" | tail -n 1)" >&2

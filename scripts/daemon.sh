@@ -1779,7 +1779,14 @@ cmd_offer() {
       esac
       ;;
   esac
-  desired="$(sqlite3 -readonly -cmd '.timeout 100' "$INSTALL_DB" 'SELECT desired FROM daemon_intent;' 2>/dev/null | LC_ALL=C tr -d '\r' || true)"
+  if [ -f "$INSTALL_DB" ]; then
+    if ! desired="$(agmsg_sqlite_capture_ro "$INSTALL_DB" -cmd '.timeout 100' 'SELECT desired FROM daemon_intent;')"; then
+      echo "agmsgd=unavailable reason=could not tell whether agmsgd is turned on: $desired"
+      return 0
+    fi
+  else
+    desired=off
+  fi
   if [ "$desired" = on ]; then
     # Turned on is an intent, not proof that notices are being delivered:
     # a failed start or a stopped executor leaves it on with nothing running.

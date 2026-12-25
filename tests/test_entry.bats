@@ -116,6 +116,15 @@ STUB
   unlike "$output" "*install --update*"
 }
 
+@test "too old on a source build tells the owner to update from that clone" {
+  fetch_mode
+  printf 'v1.11.0-rc.1-30-gabcdef0\n' > "$TEST_SKILL_DIR/VERSION"
+  STUB_RC=1 STUB_ERR="agmsg: the server says this client is too old" entry testteam alice
+  like "${lines[0]}" "agmsg here is too old for this server. This install was built from source (v1.11.0-rc.1-30-gabcdef0); update it by running install.sh --update from that clone."
+  unlike "$output" "*no newer release is published yet*"
+  unlike "$output" "*npx*"
+}
+
 @test "a round trip that hit its bound says it could not check, never nothing waiting" {
   fetch_mode
   STUB_RC=14 STUB_ERR="timed out" entry testteam alice
@@ -185,6 +194,25 @@ STUB
   : > "$TEST_SKILL_DIR/run/agmsgd-heartbeat.json"
   entry testteam alice
   [ ! -e "$TEST_SKILL_DIR/agmsg-calls" ]
+}
+
+@test "agmsgd intent unreadable (install.db unreadable): never read as off, said plainly" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  # A corrupted install.db (a real file, so -f sees it, but not a database
+  # sqlite3 can open): every read of it fails the same way -- standing in
+  # for a killed-writer file without depending on the exact WAL-recovery
+  # race (not forced on demand in CI; see the PR body). What this pins is
+  # caller behavior on ANY read failure, which is the same regardless of
+  # the mechanism.
+  printf 'not a database' > "$TEST_SKILL_DIR/run/install.db"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/agmsg-calls"\n' "$TEST_SKILL_DIR" > "$SCRIPTS/agmsg"
+  entry testteam alice
+  [ "${lines[0]}" = "agmsg is working: nothing waiting." ]
+  like "${lines[1]}" "I could not tell whether agmsgd is turned on:*"
+  # Never silently taken as off: no daemon start was skipped on a guess, and
+  # none was wrongly attempted either -- the read failed, full stop, and
+  # that is what gets said.
+  [ ! -s "$TEST_SKILL_DIR/agmsg-calls" ]
 }
 
 @test "a call without a team and an agent is refused" {
@@ -328,4 +356,69 @@ STUB
   entry testteam alice
   [ "$(grep -c '^reapprove --link-only' "$CALLS")" -eq 3 ]
   [ ! -e "$TEST_SKILL_DIR/run/entry-approval-link" ]
+}
+
+_setup_entry_notice_probe() {
+  TEST_NOTICE_ARGS="$BATS_TEST_TMPDIR/entry-notice.args"
+  TEST_NOTICE_NODE="$BATS_TEST_TMPDIR/entry-notice-node"
+  cat > "$TEST_NOTICE_NODE" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >> "$TEST_NOTICE_ARGS"
+SH
+  chmod +x "$TEST_NOTICE_NODE"
+  mkdir -p "$TEST_SKILL_DIR/run"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "CREATE TABLE IF NOT EXISTS meta (node_path TEXT); DELETE FROM meta; INSERT INTO meta VALUES ('$TEST_NOTICE_NODE');"
+  export TEST_NOTICE_ARGS
+}
+
+@test "entry forwards --notice-nonce to inbox for unread and empty inboxes, and skips ack on mark-read failure" {
+  _setup_entry_notice_probe
+  bash "$SCRIPTS/send.sh" testteam bob alice "notice mail" >/dev/null
+  entry testteam alice --notice-nonce entry-unread-1
+  [ "$status" -eq 0 ]
+  like "$output" "*notice mail*"
+  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+  [ "$(tail -1 "$TEST_NOTICE_ARGS")" = "entry-unread-1" ]
+
+  rm -f "$TEST_NOTICE_ARGS"
+  entry testteam alice --notice-nonce entry-empty-1
+  [ "$status" -eq 0 ]
+  [ "$(grep -cxF -- '--notice-ack' "$TEST_NOTICE_ARGS")" -eq 1 ]
+  [ "$(tail -1 "$TEST_NOTICE_ARGS")" = "entry-empty-1" ]
+
+  rm -f "$TEST_NOTICE_ARGS"
+  bash "$SCRIPTS/send.sh" testteam bob alice "fail mail" >/dev/null
+  printf '\n%s\n' 'storage_mark_read_batch() { return 1; }' >> "$SCRIPTS/drivers/storage/sqlite.sh"
+  entry testteam alice --notice-nonce entry-fail-1
+  [ "$status" -eq 0 ]
+  like "$output" "*I could not record them as read here*"
+  [ ! -e "$TEST_NOTICE_ARGS" ]
+}
+
+@test "entry rejects missing/invalid --notice-nonce and unknown options with exit 2 without reading the inbox" {
+  _setup_entry_notice_probe
+  bash "$SCRIPTS/send.sh" testteam bob alice "do not read" >/dev/null
+
+  run bash "$SCRIPTS/entry.sh" testteam alice --notice-nonce
+  [ "$status" -eq 2 ]; unlike "$output" "*do not read*"; [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  run bash "$SCRIPTS/entry.sh" testteam alice --notice-nonce 'bad;nonce'
+  [ "$status" -eq 2 ]; unlike "$output" "*do not read*"; [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  run bash "$SCRIPTS/entry.sh" testteam alice --notice-nonce 'two words'
+  [ "$status" -eq 2 ]; unlike "$output" "*do not read*"; [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  run bash "$SCRIPTS/entry.sh" testteam alice --unknown-flag
+  [ "$status" -eq 2 ]; unlike "$output" "*do not read*"; [ ! -e "$TEST_NOTICE_ARGS" ]
+
+  # Message stays unread.
+  run bash "$SCRIPTS/inbox.sh" testteam alice
+  [ "$status" -eq 0 ]
+  like "$output" "*do not read*"
+}
+
+@test "claude-code and codex notice-ack templates and SKILL.md point at entry.sh --notice-nonce" {
+  grep -qF "scripts/entry.sh \$TEAM \$AGENT --notice-nonce '<nonce>'" "$BATS_TEST_DIRNAME/../scripts/drivers/types/claude-code/template.md"
+  grep -qF "scripts/entry.sh \$TEAM \$AGENT --notice-nonce '<nonce>'" "$BATS_TEST_DIRNAME/../scripts/drivers/types/codex/template.md"
+  grep -qF "scripts/entry.sh \$TEAM \$AGENT --notice-nonce '<nonce>'" "$BATS_TEST_DIRNAME/../SKILL.md"
 }

@@ -545,7 +545,6 @@ WRAPPER
   [ "$status" -eq 0 ]
   [ "$output" = stopped ]
 }
-
 @test "warn_if_stopped never erases an existing down_notice on an UNOBSERVED (install.db missing) check (review round 1 NEEDS FIX)" {
   sqlite3 "$TEST_SKILL_DIR/run/install.db" "DELETE FROM daemon_start_attempts; INSERT INTO daemon_start_attempts VALUES ('2099-01-01','no usable Node recorded',0);"
   run bash -c 'source "$SCRIPTS/lib/daemon-state.sh"; agmsg_daemon_warn_if_stopped always'
@@ -577,7 +576,7 @@ WRAPPER
   # actually exercises this, not an _AGMSG_DAEMON_ROOT override alone.
   local side="$TEST_SKILL_DIR/side install"
   mkdir -p "$side/run" "$side/scripts/lib"
-  cp "$SCRIPTS/lib/daemon-state.sh" "$SCRIPTS/lib/down-notice.sh" "$SCRIPTS/lib/shquote.sh" "$SCRIPTS/lib/instance-id.sh" "$side/scripts/lib/"
+  cp "$SCRIPTS/lib/daemon-state.sh" "$SCRIPTS/lib/down-notice.sh" "$SCRIPTS/lib/shquote.sh" "$SCRIPTS/lib/instance-id.sh" "$SCRIPTS/lib/compat.sh" "$SCRIPTS/lib/sqlite-output.sh" "$side/scripts/lib/"
   sqlite3 "$side/run/install.db" < "$SCRIPTS/daemon/schema.sql"
   sqlite3 "$side/run/install.db" "UPDATE daemon_intent SET desired='on'; DELETE FROM daemon_start_attempts; INSERT INTO daemon_start_attempts VALUES ('2099-01-01','no usable Node recorded',0);"
   # An owned mock standing in for the real scripts/agmsg wrapper -- never a
@@ -604,7 +603,7 @@ WRAPPER
   # is the regression test for that fix, exercised through this caller.
   local side="$TEST_SKILL_DIR/side's install"
   mkdir -p "$side/run" "$side/scripts/lib"
-  cp "$SCRIPTS/lib/daemon-state.sh" "$SCRIPTS/lib/down-notice.sh" "$SCRIPTS/lib/shquote.sh" "$SCRIPTS/lib/instance-id.sh" "$side/scripts/lib/"
+  cp "$SCRIPTS/lib/daemon-state.sh" "$SCRIPTS/lib/down-notice.sh" "$SCRIPTS/lib/shquote.sh" "$SCRIPTS/lib/instance-id.sh" "$SCRIPTS/lib/compat.sh" "$SCRIPTS/lib/sqlite-output.sh" "$side/scripts/lib/"
   sqlite3 "$side/run/install.db" < "$SCRIPTS/daemon/schema.sql"
   sqlite3 "$side/run/install.db" "UPDATE daemon_intent SET desired='on'; DELETE FROM daemon_start_attempts; INSERT INTO daemon_start_attempts VALUES ('2099-01-01','no usable Node recorded',0);"
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$#:$*" >> "%s/agmsg-argv-log"\n' "$side" > "$side/scripts/agmsg"

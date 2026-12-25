@@ -8,6 +8,8 @@
 _AGMSG_FETCH_TEAM_SRC="${BASH_SOURCE[0]:-$0}"
 case "$_AGMSG_FETCH_TEAM_SRC" in */*) _AGMSG_FETCH_TEAM_DIR="${_AGMSG_FETCH_TEAM_SRC%/*}" ;; *) _AGMSG_FETCH_TEAM_DIR=. ;; esac
 unset _AGMSG_FETCH_TEAM_SRC
+# shellcheck source=instance-id.sh
+source "$_AGMSG_FETCH_TEAM_DIR/instance-id.sh"
 
 # agmsg_team_syncs_on_demand <team> -> 0 when the team's mode record says fetch.
 agmsg_team_syncs_on_demand() {
@@ -17,7 +19,7 @@ agmsg_team_syncs_on_demand() {
 }
 
 # agmsg_fetch_lock_live <lock-file> -> 0 while the lock names a process that is
-# still running (builtins only: the pid read from the lock's JSON, then kill -0).
+# still running (the pid read from the lock's JSON, checked via _agmsg_pid_alive).
 # A lock whose holder is gone is stale; remote.sh fetch replaces it itself.
 agmsg_fetch_lock_live() {
   local doc="" pid=""
@@ -25,7 +27,7 @@ agmsg_fetch_lock_live() {
   IFS= read -r doc < "$1" 2>/dev/null || [ -n "$doc" ] || return 1
   [[ "$doc" =~ \"pid\":([0-9]+) ]] || return 1
   pid="${BASH_REMATCH[1]}"
-  kill -0 "$pid" 2>/dev/null
+  _agmsg_pid_alive "$pid"
 }
 
 # agmsg_fetch_round <team> <seconds>

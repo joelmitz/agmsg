@@ -35,6 +35,13 @@ case "${1:-}" in
   *) echo "usage: update-command.sh [--newest|--newer-only]" >&2; exit 2 ;;
 esac
 
+if raw_version="$(agmsg_source_build_version "$SKILL_DIR")"; then
+  if [ "$newer_only" -eq 0 ]; then
+    echo "agmsg: this install was built from source ($raw_version); update it by running install.sh --update from that clone." >&2
+  fi
+  exit 3
+fi
+
 repair="$(agmsg_update_command "$SKILL_DIR")"
 case "$repair" in
   *agmsg@latest*) [ "$newer_only" -eq 1 ] || { printf '%s\n' "$repair"; exit 0; } ;;
