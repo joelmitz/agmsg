@@ -348,7 +348,8 @@ union_of_shards() {
   [ "$listed" -eq "$linux" ]
   [ "$((listed - excluded))" -eq "$mac" ]
   # macOS is held at 6: five shards ran 1527-1692 s against the 1800 s job cap.
-  [ "$mac" -eq 6 ]
+  # fork: 7 にする。fork の実測合計では 6 だと最長の shard が約 40 分で、上限の 45 分に近い。
+  [ "$mac" -eq 7 ]
   totals="$(sed -n "s/^ *SHARD_TOTALS: '\(.*\)'$/\1/p" "$wf")"
   [ "$totals" = "$linux $mac" ]
   # ...and the shard job's display name must name the same totals.

@@ -658,19 +658,21 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        # fork: macOS は 7 shard（下の履歴は 6 の理由）。fork の実測合計は約 14000 秒で、6 だと
+        # 最長の shard が約 40 分になり、上限の 45 分に近い。7 なら約 34 分。同時に走る
+        # macOS job は 5 本までなので、2 本は空きを待つ。
         # macOS runs 6 shards, Linux 10. Five shards gave macOS shards of 1527-1692 s
         # on real runners (cap 1800 s, #1107), so macOS stays at 6. GitHub runs at
         # most 5 macOS jobs at once for this account, so a sixth shard can wait for
         # a slot; folding the macOS storage contract into shard 5 (instead of a job
         # of its own) keeps a run at 6 macOS bats jobs, not 7.
         exclude:
-          - { os: macos-latest, shard: 7 }
           - { os: macos-latest, shard: 8 }
           - { os: macos-latest, shard: 9 }
           - { os: macos-latest, shard: 10 }
         include:
           - { os: ubuntu-latest, total: 10 }
-          - { os: macos-latest, total: 6 }
+          - { os: macos-latest, total: 7 }
     env:
       SHARD_TOTAL: ${{ matrix.total }}
       # A single bats test that hangs used to hold a shard until its 30-minute
@@ -1000,7 +1002,9 @@ jobs:
         env:
           AGMSG_BATS_SKIP: ${{ needs.changes.outputs.bats_skip }}
           # Linux total, macOS total: the `total` values of the bats-shard matrix.
-          SHARD_TOTALS: '10 6'
+          SHARD_TOTALS: '10 7'
+          # fork 専用: shard の job と同じ重み表で割り当てを確かめる。
+          SHARD_TESTS_SECONDS_TABLE: .github/scripts/bats-file-seconds.fork.tsv
           FULL: ${{ needs.changes.outputs.full }}
         run: |
           set -euo pipefail
@@ -1020,6 +1024,10 @@ jobs:
               exit 1
             fi
           done
+          # fork 専用: 重み表に無いテストは平均値で見積もられ、振り分けが偏る。件数を出して
+          # 表の取り直しに気づけるようにする（失敗にはしない）。
+          unlisted="$(find tests -maxdepth 1 -name '*.bats' | sed 's#.*/##' | grep -vxF -f <(awk -F'\t' '$0 !~ /^#/ && NF == 2 { print $1 }' "$SHARD_TESTS_SECONDS_TABLE") | grep -c . || true)"
+          echo "::notice title=bats weight table::$unlisted test file(s) not listed in $SHARD_TESTS_SECONDS_TABLE"
           # The other green, named the same way (#798): how many files the
           # shards ran, so a full pass and a skip never read alike.
           # grep -c exits 1 on a count of 0, which a diff that skips every file
@@ -1027,7 +1035,7 @@ jobs:
           count="$(printf '%s\n' "$expected" | grep -c . || true)"
           # What ran: macOS shards run only on a full run (release pull request,
           # daily); an ordinary pull request runs the ubuntu shards alone.
-          if [ "$FULL" = true ]; then ran="the ubuntu (10) and macOS (6) shards"; else ran="the ubuntu shards only (macOS runs on the release pull request and daily)"; fi
+          if [ "$FULL" = true ]; then ran="the ubuntu (10) and macOS (7) shards"; else ran="the ubuntu shards only (macOS runs on the release pull request and daily)"; fi
           if [ -n "$AGMSG_BATS_SKIP" ]; then
             skipped="$(printf '%s' "$AGMSG_BATS_SKIP" | tr ',' '\n' | grep -c . || true)"
             printf '%s\n' "## bats: suite ran, $skipped file(s) skipped" "" "$count test files ran on $ran, and every shard that ran passed. $skipped more file(s) were not run because nothing they read was changed by this diff; the release pull request and the daily run cover them." >> "$GITHUB_STEP_SUMMARY"
