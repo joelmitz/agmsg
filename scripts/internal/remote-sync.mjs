@@ -2423,14 +2423,19 @@ export function validateErrorBinding(config, status, body) {
 const TEAM_CONFIRM_TTL_MS = 5 * 60_000;
 const teamConfirmedUntil = new Map();
 
-export async function confirmTeamWithCredential(serverUrl, teamId, body) {
+export async function confirmTeamWithCredential(serverUrl, teamId, body, teamMode) {
   if (body.team_id !== undefined) return body;
   const key = `${serverUrl}|${teamId}`;
   if ((teamConfirmedUntil.get(key) ?? 0) > Date.now()) return { ...body, team_id: teamId };
   const auth = await bearerFor(serverUrl);
   if (!auth.Authorization) return body;
   const capabilities = await send(
-    { server_url: serverUrl, remote_team_id: teamId, server_instance_id: body.server_instance_id },
+    {
+      server_url: serverUrl,
+      remote_team_id: teamId,
+      server_instance_id: body.server_instance_id,
+      ...(teamMode ? { team_mode: teamMode } : {}),
+    },
     "/v1/capabilities", {});
   if (capabilities?.team_id !== teamId) return body;
   teamConfirmedUntil.set(key, Date.now() + TEAM_CONFIRM_TTL_MS);
@@ -2528,7 +2533,7 @@ export async function health(serverUrl, teamId, teamMode) {
     if (response.status === 429) error.retryAfterS = retryAfterOf(response.headers, body);
     throw error;
   }
-  return confirmTeamWithCredential(serverUrl, teamId, body);
+  return confirmTeamWithCredential(serverUrl, teamId, body, teamMode);
 }
 
 function validateBinding(config, body) {

@@ -198,6 +198,22 @@ recorded_device_endpoint() {   # [team]
   stop_engine
 }
 
+@test "device connect: 409 adopt recovery stores Agmsg-Team-Mode in the binding" {
+  start_mock MOCK_FEATURES=team-mode-header
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  stop_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  local tmp="$BATS_TEST_TMPDIR/cfg-no-binding.json"
+  jq 'del(.remote_binding)' "$cfg" > "$tmp"
+  mv "$tmp" "$cfg"
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  has "$output" "already registered"
+  [ "$(jq -r '.remote_binding.team_mode' "$cfg")" = "own" ]
+  stop_engine
+}
+
 @test "device connect: --e2ee gets Agmsg-Team-Mode own on the same /v1/connect, from this connect's own choice, not a later read" {
   start_mock MOCK_FEATURES=team-mode-header
   run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam

@@ -247,6 +247,32 @@ test("health: Agmsg-Team-Mode rides with Agmsg-Team-ID when the caller has one, 
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("health: Agmsg-Team-Mode rides on the /v1/capabilities confirmation fallback when health omits team_id", async () => {
+  let dir;
+  let capsHeaders;
+  await withServer((req, body, res) => {
+    if (req.url === "/v1/token/nonce") return json(res, 200, { nonce: "n0" });
+    if (req.url === "/v1/token") return json(res, 200, tokenReply(1));
+    const instanceId = "0190f0c8-7a2b-7c3d-8e4f-0123456789ab";
+    if (req.url === "/v1/health") {
+      return json(res, 200, { status: "ok", database: "ok", protocol_version: 1, server_instance_id: instanceId });
+    }
+    if (req.url === "/v1/capabilities") {
+      capsHeaders = req.headers;
+      return json(res, 200, { protocol_version: 1, server_instance_id: instanceId, team_id: TEAM_ID });
+    }
+    return json(res, 404, {});
+  }, async (origin) => {
+    dir = approved(origin);
+    await adopt(origin, dir, "dev-1", "n0");
+    const answer = await health(origin, TEAM_ID, "own");
+    assert.equal(answer.team_id, TEAM_ID);
+    assert.equal(capsHeaders["agmsg-team-id"], TEAM_ID);
+    assert.equal(capsHeaders["agmsg-team-mode"], "own");
+  });
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("health: an expired token is replaced once with the nonce the refusal carries", async () => {
   let issued = 0;
   let dir;

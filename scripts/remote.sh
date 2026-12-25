@@ -2488,7 +2488,7 @@ _remote_adopt_registration() {
 
   echo "Team '$team' is already registered on $(_remote_endpoint_display "$endpoint"); adopting that registration and continuing." >&2
   _remote_write_binding "$cfg" "$endpoint" "$binding_cipher" "$caps_file" \
-    "$expected_binding_revision" "$device_endpoint" || {
+    "$expected_binding_revision" "$device_endpoint" "$_REMOTE_CONNECT_TEAM_MODE" || {
     rm -f "$caps_file" "$members_file"; trap - EXIT INT TERM
     return 1
   }
