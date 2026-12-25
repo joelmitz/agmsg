@@ -218,6 +218,43 @@ _agmsg_input_box_rule_is_labeled() {
   return 1
 }
 
+# True when lines strictly between indices <top> and <bottom> in the caller's
+# `plain` array form an Antigravity background-task status panel (one or more
+# non-blank lines, each either a task entry starting with "● " / "○ " or an
+# overflow line "↓ <digits> more", with optional leading/trailing spaces and
+# CR). Any other line rejects the whole region so ordinary content between
+# rules is never skipped over.
+_agmsg_input_box_is_task_panel() {
+  local top="$1" bottom="$2" i count=0 s cr=$'\r' n_part
+  i=$((top + 1))
+  [ "$i" -lt "$bottom" ] || return 1
+  while [ "$i" -lt "$bottom" ]; do
+    s="${plain[$i]}"
+    while :; do
+      case "$s" in
+        *"$cr") s="${s%"$cr"}" ;;
+        *" ") s="${s% }" ;;
+        *) break ;;
+      esac
+    done
+    while :; do
+      case "$s" in " "*) s="${s# }" ;; *) break ;; esac
+    done
+    case "$s" in
+      '● '*|'○ '*) count=$((count + 1)) ;;
+      '↓ '*\ more)
+        n_part="${s#↓ }"
+        n_part="${n_part% more}"
+        case "$n_part" in ''|*[!0-9]*) return 1 ;; esac
+        count=$((count + 1))
+        ;;
+      *) return 1 ;;
+    esac
+    i=$((i + 1))
+  done
+  [ "$count" -ge 1 ]
+}
+
 # Boxed style (Claude Code): the input sits between the LAST rule line on
 # the screen (bottom) and the NEAREST rule line above it (top), where a rule
 # line is one whose STYLE-STRIPPED content starts with a run of 20+ "─".
@@ -290,6 +327,34 @@ _agmsg_input_box_raw_boxed() {
     i=$((i - 1))
   done
   [ "$top" -ge 0 ] || return 1
+
+  # Antigravity renders a live background-task panel between two rules BELOW
+  # the input box (e.g. "  ● [12:10:16] 10m timer running", optional "  ↓ 1 more").
+  # Only when marker is '>' and the last same-width rule pair wraps strictly
+  # such a panel, step up exactly one same-width rule pair to inspect the box
+  # above it. Any non-panel line, mismatched rule width, or other agent marker
+  # keeps the strict last-pair behavior unchanged.
+  if [ "$marker" = '>' ] && [ "$run" -eq "$bottom_run" ] \
+    && _agmsg_input_box_is_task_panel "$top" "$bottom"; then
+    local panel_top="$top" prev_top=-1 prev_run=0
+    i=$((panel_top - 1))
+    while [ "$i" -ge 0 ]; do
+      case "${plain[$i]}" in
+        "$rule"*)
+          prev_run="$(_agmsg_input_box_rule_run_len "${plain[$i]}")"
+          if [ "$prev_run" -eq "$bottom_run" ]; then
+            prev_top="$i"
+          fi
+          break
+          ;;
+      esac
+      i=$((i - 1))
+    done
+    if [ "$prev_top" -ge 0 ]; then
+      top="$prev_top"
+      bottom="$panel_top"
+    fi
+  fi
 
   local marker_seen=0
   i=$((top + 1))

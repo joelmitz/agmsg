@@ -74,3 +74,85 @@ RULE="────────────────────"
   [ "$status" -eq 0 ]
   [[ "$output" == *">"* ]]
 }
+
+@test "antigravity idle box with 1 running background task locates the input box above the task panel" {
+  local rule screen
+  rule="$(printf '─%.0s' $(seq 1 32))"
+  screen="$(printf '%s\n>\n%s\n  ● [12:10:16] 10m timer running\n%s\n? for shortcuts        auto · Gemini Helium · medium · 1 task(s) · /tasks\n' \
+    "$rule" "$rule" "$rule")"
+  run agmsg_input_box_locate '>' yes "$screen"
+  [ "$status" -eq 0 ]
+  [ "$output" = '>' ]
+  refute agmsg_input_box_is_real_draft '>' "$output" '38;5;8 90 38;2;154;160;166'
+}
+
+@test "antigravity idle box with multiple background tasks locates the input box above the task panel" {
+  local rule screen
+  rule="$(printf '─%.0s' $(seq 1 60))"
+  screen="$(printf '%s\n>\n%s\n  ● [12:10:16] 10m timer running\n  ○ [12:10:18] bash: npm test\n  ● [12:10:20] 5m timer running\n%s\n? for shortcuts\n' \
+    "$rule" "$rule" "$rule")"
+  run agmsg_input_box_locate '>' yes "$screen"
+  [ "$status" -eq 0 ]
+  [ "$output" = '>' ]
+}
+
+@test "antigravity idle box with overflowed task panel ('↓ 1 more') locates the input box" {
+  local rule screen
+  rule="$(printf '─%.0s' $(seq 1 50))"
+  screen="$(printf '%s\n>\n%s\n  ● [12:10:16] 10m timer running\n  ● [12:10:18] bash: bats tests\n  ↓ 1 more\n%s\n? for shortcuts\n' \
+    "$rule" "$rule" "$rule")"
+  run agmsg_input_box_locate '>' yes "$screen"
+  [ "$status" -eq 0 ]
+  [ "$output" = '>' ]
+}
+
+@test "antigravity narrow pane (20-char rule) with background task locates the input box" {
+  local rule screen
+  rule="$(printf '─%.0s' $(seq 1 20))"
+  screen="$(printf '%s\n>\n%s\n  ● [12:10] timer\n  ↓ 2 more\n%s\n? for shortcuts\n' \
+    "$rule" "$rule" "$rule")"
+  run agmsg_input_box_locate '>' yes "$screen"
+  [ "$status" -eq 0 ]
+  [ "$output" = '>' ]
+}
+
+@test "antigravity draft text in input box with background task is still refused as real draft" {
+  local rule screen
+  rule="$(printf '─%.0s' $(seq 1 40))"
+  screen="$(printf '%s\n> hello world\n%s\n  ● [12:10:16] 10m timer running\n%s\n? for shortcuts\n' \
+    "$rule" "$rule" "$rule")"
+  run agmsg_input_box_locate '>' yes "$screen"
+  [ "$status" -eq 0 ]
+  agmsg_input_box_is_real_draft '>' "$output" '38;5;8 90 38;2;154;160;166'
+}
+
+@test "antigravity non-task-panel lines below the input box are NOT skipped (box_not_found)" {
+  local rule screen
+  rule="$(printf '─%.0s' $(seq 1 40))"
+  screen="$(printf '%s\n>\n%s\n  some ordinary output line\n%s\n' \
+    "$rule" "$rule" "$rule")"
+  run agmsg_input_box_locate '>' yes "$screen"
+  [ "$status" -eq 1 ]
+}
+
+@test "antigravity confirmation screen AND background task panel together are NOT typed into" {
+  local rule screen rc=0
+  rule="$(printf '─%.0s' $(seq 1 40))"
+  # Case 1: unboxed confirmation prompt above task panel -> locate fails or is real draft.
+  screen="$(printf '%s\nFile access\n%s\nAllow access to this file?\n> 1. Yes, allow access\n  2. No, deny access\n%s\n  ● [12:10:16] 10m timer running\n%s\n' \
+    "$rule" "$rule" "$rule" "$rule")"
+  run agmsg_input_box_locate '>' yes "$screen"
+  if [ "$status" -eq 0 ]; then
+    agmsg_input_box_is_real_draft '>' "$output" '38;5;8 90 38;2;154;160;166' || rc=$?
+    [ "$rc" -eq 0 ]
+  fi
+}
+
+@test "non-antigravity marker (Claude Code '❯') never skips a task-panel-shaped region" {
+  local rule screen
+  rule="$(printf '─%.0s' $(seq 1 40))"
+  screen="$(printf '%s\n❯\n%s\n  ● [12:10:16] 10m timer running\n%s\n' \
+    "$rule" "$rule" "$rule")"
+  run agmsg_input_box_locate '❯' yes "$screen"
+  [ "$status" -eq 1 ]
+}
