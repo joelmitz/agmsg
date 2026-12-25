@@ -143,18 +143,33 @@ _host_of() {
 @test "backup: two writers stay serialized even when mkdir exits 0 on an existing lock directory" {
   _on_duet
   local fakebin="$BATS_TEST_TMPDIR/fake-mkdir-bin"
+  local arrived="$BATS_TEST_TMPDIR/mkdir-arrived"
+  local hits="$BATS_TEST_TMPDIR/mkdir-existing-hits"
   local real_mkdir
   real_mkdir="$(command -v mkdir)"
-  mkdir -p "$fakebin"
+  mkdir -p "$fakebin" "$arrived"
   cat > "$fakebin/mkdir" <<EOF
 #!/usr/bin/env bash
-if [ "\$#" -eq 1 ] && [ -d "\$1" ]; then
-  exit 0
+if [ "\$#" -eq 1 ] && [ "\$1" = "$ROOT/lock.d" ] && [ ! -f "$hits" ]; then
+  : > "$arrived/\$\$"
+  waited=0
+  while [ "\$(find "$arrived" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" -lt 2 ] && [ "\$waited" -lt 200 ]; do
+    sleep 0.05
+    waited=\$((waited + 1))
+  done
+  if "$real_mkdir" "\$@" 2>/dev/null; then
+    exit 0
+  fi
+  if [ -d "\$1" ]; then
+    printf '%s\n' "\$\$" >> "$hits"
+    exit 0
+  fi
 fi
 exec "$real_mkdir" "\$@"
 EOF
   chmod +x "$fakebin/mkdir"
   PATH="$fakebin:$PATH" _run_two_backups
+  [ -s "$hits" ]
   [ -f "$ROOT/g1.manifest" ]
   [ -f "$ROOT/g2.manifest" ]
   [ ! -e "$ROOT/lock.d" ]
