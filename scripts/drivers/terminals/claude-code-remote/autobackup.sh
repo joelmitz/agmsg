@@ -82,10 +82,14 @@ _lock_take() {   # <root>
   local tok host pid nonce epoch now judged again tn
   MY_TOKEN="$(_host_id) $$ $RANDOM$RANDOM $(date +%s)"
   while [ "$tries" -lt "$max" ]; do
-    if mkdir "$root/lock.d" 2>/dev/null; then
-      printf '%s\n' "$MY_TOKEN" > "$root/lock.d/owner" 2>/dev/null
-      LOCK_ROOT="$root"
-      return 0
+    # Guard mkdir with both a pre-check and noclobber (O_CREAT|O_EXCL) on owner:
+    # uutils coreutils 0.10.0 (Ubuntu 26.04) can exit 0 from mkdir on an existing
+    # directory under concurrent creation, letting two callers pass mkdir alone.
+    if [ ! -e "$root/lock.d" ] && mkdir "$root/lock.d" 2>/dev/null; then
+      if (set -o noclobber; printf '%s\n' "$MY_TOKEN" > "$root/lock.d/owner") 2>/dev/null; then
+        LOCK_ROOT="$root"
+        return 0
+      fi
     fi
     tok=""; { IFS= read -r tok < "$root/lock.d/owner"; } 2>/dev/null || true
     judged=0
@@ -103,19 +107,24 @@ _lock_take() {   # <root>
         case "$epoch" in ''|*[!0-9]*) ;; *) [ $((now - epoch)) -gt "$stale" ] && judged=1 ;; esac
       fi
     fi
-    if [ "$judged" -eq 1 ] && mkdir "$root/lock.d.takeover" 2>/dev/null; then
+    if [ "$judged" -eq 1 ] && [ ! -e "$root/lock.d.takeover" ] && mkdir "$root/lock.d.takeover" 2>/dev/null \
+      && (set -o noclobber; printf '%s\n' "$MY_TOKEN" > "$root/lock.d.takeover/owner") 2>/dev/null; then
       again=""; { IFS= read -r again < "$root/lock.d/owner"; } 2>/dev/null || true
       if [ "$again" = "$tok" ]; then
         rm -f "$root/lock.d/owner" 2>/dev/null
         rmdir "$root/lock.d" 2>/dev/null
       fi
+      rm -f "$root/lock.d.takeover/owner" 2>/dev/null
       rmdir "$root/lock.d.takeover" 2>/dev/null
       continue
     fi
     # a takeover directory left by a process that died is cleared after a minute
     if [ -d "$root/lock.d.takeover" ]; then
       tn="$(find "$root/lock.d.takeover" -maxdepth 0 -mmin +1 2>/dev/null)"
-      [ -z "$tn" ] || rmdir "$root/lock.d.takeover" 2>/dev/null
+      if [ -n "$tn" ]; then
+        rm -f "$root/lock.d.takeover/owner" 2>/dev/null
+        rmdir "$root/lock.d.takeover" 2>/dev/null
+      fi
     fi
     tries=$((tries + 1))
     sleep 1

@@ -140,6 +140,29 @@ _host_of() {
   [ "$status" -eq 0 ]
 }
 
+@test "backup: two writers stay serialized even when mkdir exits 0 on an existing lock directory" {
+  _on_duet
+  local fakebin="$BATS_TEST_TMPDIR/fake-mkdir-bin"
+  local real_mkdir
+  real_mkdir="$(command -v mkdir)"
+  mkdir -p "$fakebin"
+  cat > "$fakebin/mkdir" <<EOF
+#!/usr/bin/env bash
+if [ "\$#" -eq 1 ] && [ -d "\$1" ]; then
+  exit 0
+fi
+exec "$real_mkdir" "\$@"
+EOF
+  chmod +x "$fakebin/mkdir"
+  PATH="$fakebin:$PATH" _run_two_backups
+  [ -f "$ROOT/g1.manifest" ]
+  [ -f "$ROOT/g2.manifest" ]
+  [ ! -e "$ROOT/lock.d" ]
+  [ ! -e "$ROOT/lock.d.takeover" ]
+  run bash "$AB" restore
+  [ "$status" -eq 0 ]
+}
+
 @test "backup: a lock from another host is live until it is older than the stated age, and is never removed by a pid check" {
   _on_duet
   mkdir -p "$ROOT/lock.d"
