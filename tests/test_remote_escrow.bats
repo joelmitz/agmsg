@@ -1043,6 +1043,9 @@ plaintext_binding_endpoint() {
 @test "escrow publish: epochs go to the server in order from its next one, and a rerun after a failure sends only what is missing" {
   run bash -c '
     . "'"$SCRIPTS"'/remote.sh" 2>/dev/null
+    STUB_DIR="'"$BATS_TEST_TMPDIR"'/stub-scripts"; mkdir -p "$STUB_DIR"
+    printf "#!/usr/bin/env bash\necho v1\n" > "$STUB_DIR/remote-sync.sh"
+    SCRIPT_DIR="$STUB_DIR"
     SENT="'"$BATS_TEST_TMPDIR"'/sent"; : > "$SENT"
     _remote_escrow_local_epoch() { echo 3; }
     _remote_escrow_register_device() { return 0; }

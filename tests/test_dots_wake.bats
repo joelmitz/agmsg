@@ -353,7 +353,7 @@ _host_of() {
   mkdir -p "$A/run/dots-wake.lock"
   printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
   local i
-  for i in 1 2 3 4 5 6; do ( env SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh" > "$BATS_TEST_TMPDIR/out.$i" 2>&1 ) & done
+  for i in 1 2 3 4 5 6; do ( env SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh" > "$BATS_TEST_TMPDIR/out.$i" 2>&1 3>&- ) & done
   wait
   local ids; ids="$(cat "$BATS_TEST_TMPDIR"/out.* | sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' | sort -u | wc -l | tr -d ' ')"
   [ "$ids" -eq 1 ]

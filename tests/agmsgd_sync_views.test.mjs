@@ -15,7 +15,7 @@ const ENDPOINT = 'https://cloud.example/t/agsy_deadbeef_SECRETSECRETSECRETSECRET
 // root from point at the copy, never at a real one.
 function install(t, mode) {
   const root = mkdtempSync(path.join(tmpdir(), 'agmsg-sync-views-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   cpSync(path.join(REPO, 'scripts'), path.join(root, 'scripts'), { recursive: true });
   chmodSync(path.join(root, 'scripts', 'remote.sh'), 0o755);
   mkdirSync(path.join(root, 'run'), { recursive: true });
