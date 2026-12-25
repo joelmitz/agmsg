@@ -245,10 +245,13 @@ cmd_restore() {
   for n in $(_generations); do
     seen=1
     bv="$(_manifest_get "$root/g$n.manifest" agmsg_version || true)"
-    if [ -n "$bv" ] && agmsg_version_newer "$bv" "$cur_ver"; then
-      echo "this backup was written by agmsg $bv; install that version or newer" >&2
-      return 11
-    fi
+    case "$bv" in
+      *.*.*)
+        if agmsg_version_newer "$bv" "$cur_ver"; then
+          echo "this backup was written by agmsg $bv; install that version or newer" >&2
+          return 11
+        fi ;;
+    esac
     if _verify "$root" "$n"; then
       if ! out="$(bash "$HERE/restore.sh" "$STAGE/payload-$n" 2>&1 >/dev/null)"; then
         echo "$(printf '%s' "$out" | tail -n 1)" >&2
