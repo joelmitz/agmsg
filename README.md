@@ -486,8 +486,6 @@ git pull
 
 DB and team configs are preserved. Only scripts and assets are updated.
 
-An update replaces files; it does not by itself switch over everything that is already running, and the version it stamps depends on the clone you ran it from. See [docs/upgrading.md](docs/upgrading.md) for the fork-tag pitfall and for the four long-lived processes to account for afterwards.
-
 ### Upgrading from 1.5.x
 
 `--update` does not enable agmsgd. If you have never run `agmsg daemon enable`, nothing changes: agmsgd stays off, and messaging keeps working exactly as it did on 1.5.x. If agmsgd is currently on, an update restarts it on the new version automatically; if `agmsg daemon status` still shows it stopped afterward, run `agmsg daemon start`. If you had turned it off yourself (`agmsg daemon disable`), it stays off through the update, as intended.
