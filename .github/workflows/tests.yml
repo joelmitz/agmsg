@@ -617,7 +617,11 @@ jobs:
     # A macOS shard with nothing to run (an ordinary pull request, or a
     # docs-only diff) reports from an ubuntu runner instead of waiting for a
     # macOS one. Shard 5 stays on macOS when the jsonl contract runs there.
-    runs-on: ${{ (matrix.os == 'macos-latest' && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.full == 'false') && !(matrix.shard == 5 && needs.changes.outputs.contracts_needed != 'false')) && 'ubuntu-latest' || matrix.os }}
+    # Keep matrix.os as 'ubuntu-latest' so job/check names and shard calculations stay unchanged.
+    # Pin Ubuntu shards to ubuntu-24.04 because ubuntu-latest (26.04) ships uutils coreutils 0.10.0,
+    # whose mkdir can exit 0 on concurrent creation of an existing lock directory.
+    # Revert once upstream fixes the mkdir lock race and this fork merges that fix.
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || ((matrix.os == 'macos-latest' && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.full == 'false') && !(matrix.shard == 5 && needs.changes.outputs.contracts_needed != 'false')) && 'ubuntu-latest' || matrix.os) }}
     # `actions: read` lets a rerun find the earlier attempt's results record (below).
     permissions:
       contents: read
