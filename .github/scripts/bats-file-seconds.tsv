@@ -219,3 +219,37 @@ test_watch_once.bats	39
 test_watch_process_count.bats	18
 test_watch_stuck_map.bats	4
 test_where.bats	3
+# Fork-only test files (absent from the upstream run above): macOS wall seconds from
+# joelmitz/agmsg tests.yml run 51827044468 (2026-12-25, head c3da1d6c), bats-timings artifacts.
+test_agent_ready.bats	7
+test_agmsgd_channel_seams.bats	0
+test_agmsgd_codex_record_delivery.bats	19
+test_agmsgd_duet_backup.bats	1
+test_always_on_skill.bats	31
+test_bundle_core_fetch.bats	1
+test_dots_wake.bats	110
+test_duet_backup.bats	37
+test_duet_life.bats	32
+test_entry.bats	73
+test_fork_daily_rerun_2nd.bats	1
+test_fork_sync_workflow.bats	1
+test_helper_host_isolation.bats	1
+test_history_before.bats	21
+test_history_before_driver.bats	10
+test_host_identify.bats	9
+test_host_setup.bats	12
+test_message_address.bats	2
+test_muse_hook.bats	83
+test_muse_life_support.bats	247
+test_no_escrow_e2e_claim.bats	0
+test_remote_account_new_lock.bats	19
+test_remote_device.bats	938
+test_remote_escrow.bats	199
+test_remote_fetch_status.bats	26
+test_sqlite_readonly.bats	3
+test_terminal_claude_code_remote.bats	23
+test_terminal_delivery_modes.bats	18
+test_terminal_grokbot.bats	23
+test_terminal_muse.bats	4
+test_unread_count.bats	10
+test_update_command.bats	2
