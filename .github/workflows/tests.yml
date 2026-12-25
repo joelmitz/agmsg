@@ -621,7 +621,7 @@ jobs:
     # Pin Ubuntu shards to ubuntu-24.04 because ubuntu-latest (26.04) ships uutils coreutils 0.10.0,
     # whose mkdir can exit 0 on concurrent creation of an existing lock directory.
     # Revert once upstream fixes the mkdir lock race and this fork merges that fix.
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || ((matrix.os == 'macos-latest' && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.full == 'false') && !(matrix.shard == 5 && needs.changes.outputs.contracts_needed != 'false')) && 'ubuntu-latest' || matrix.os) }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || (matrix.os == 'macos-latest' && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.full == 'false') && !(matrix.shard == 5 && needs.changes.outputs.contracts_needed != 'false')) && 'ubuntu-latest' || matrix.os }}
     # `actions: read` lets a rerun find the earlier attempt's results record (below).
     permissions:
       contents: read
