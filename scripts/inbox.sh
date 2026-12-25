@@ -124,9 +124,13 @@ _agmsg_wait_for_message() {
   node_path="$(command -v node 2>/dev/null || true)"
   [ -n "$node_path" ] || return 1
   # Ensure agmsgd is up only on an always-on host -- it owns starting it there.
+  # On Duet (claude-code-remote), duet-life.sh already runs daemon start at the
+  # top of inbox.sh, so skip starting it a second time here.
   # Off a host this stays today's behaviour: try the client; a down agmsgd is
   # the ordinary "failed"/absent case the switch below already handles.
-  if _agmsg_always_on_host 2>/dev/null; then
+  local _agmsg_term=""
+  { IFS= read -r _agmsg_term < "${SCRIPT_DIR%/scripts}/run/install-terminal"; } 2>/dev/null || true
+  if [ "${_agmsg_term%$'\r'}" != claude-code-remote ] && _agmsg_always_on_host 2>/dev/null; then
     # shellcheck disable=SC1091
     { . "$SCRIPT_DIR/lib/terminal-registry.sh" && . "$SCRIPT_DIR/lib/sqlite-output.sh" && . "$SCRIPT_DIR/lib/agent-ready.sh"; } 2>/dev/null || true
     _agmsg_ready_rc=0; agmsg_agent_role_ready "${SCRIPT_DIR%/scripts}" || _agmsg_ready_rc=$?
@@ -214,7 +218,9 @@ _agmsg_always_on_host() {
   t="$(agmsg_install_terminal_read 2>/dev/null)" || return 1
   [ "$(agmsg_terminal_get "$t" host 2>/dev/null)" = 1 ]
 }
-if [ "$QUIET" != true ] && [ "${AGMSG_INBOX_AFTER_WAIT:-}" != 1 ] && _agmsg_always_on_host; then
+_agmsg_inbox_term=""
+{ IFS= read -r _agmsg_inbox_term < "${SCRIPT_DIR%/scripts}/run/install-terminal"; } 2>/dev/null || true
+if [ "$QUIET" != true ] && [ "${AGMSG_INBOX_AFTER_WAIT:-}" != 1 ] && [ "${_agmsg_inbox_term%$'\r'}" != claude-code-remote ] && _agmsg_always_on_host; then
   _agmsg_node="$(command -v node 2>/dev/null || true)"
   # shellcheck disable=SC1091
   { . "$SCRIPT_DIR/lib/terminal-registry.sh" && . "$SCRIPT_DIR/lib/sqlite-output.sh" && . "$SCRIPT_DIR/lib/agent-ready.sh"; } 2>/dev/null || true

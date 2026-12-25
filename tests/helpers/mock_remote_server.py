@@ -76,7 +76,7 @@ DATA_PLANE_URL = os.environ.get("MOCK_DATA_PLANE_URL", "")
 # response for an unknown path) on everything else. Empty is the single-origin
 # fixture, answering every route, unchanged.
 ROLE = os.environ.get("MOCK_ROLE", "")
-API_ROLE_PREFIXES = ("/v1/health", "/v1/device/", "/approve", "/v1/token", "/v1/devices", "/_test/")
+API_ROLE_PREFIXES = ("/v1/health", "/v1/device/", "/approve", "/v1/token", "/v1/devices", "/v1/account/key", "/_test/")
 SYNC_ROLE_PREFIXES = ("/v1/health", "/v1/connect", "/v1/teams", "/v1/messages", "/v1/members",
                       "/v1/read-state", "/v1/roster-snapshot", "/v1/token", "/v1/keys",
                       "/v1/capabilities", "/_test/")
