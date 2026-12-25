@@ -1,0 +1,62 @@
+name: exp-duet-backup-repro
+
+on:
+  push:
+    branches:
+      - exp/duet-backup-race-repro
+
+permissions:
+  contents: read
+
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    env:
+      BATS_TEST_TIMEOUT: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bats
+        run: |
+          npm config set prefix "$HOME/.npm-global"
+          npm install -g bats
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+
+      - name: Show tool versions
+        run: |
+          bash --version | head -n 1
+          mkdir --version | head -n 1
+          tar --version | head -n 1
+          sqlite3 --version
+          find --version | head -n 1
+          bats --version
+          nproc
+          uname -a
+
+      - name: Repeat tests 3 and 5
+        run: |
+          set -u
+          iters=90
+          repdir="$(mktemp -d)"
+          trap 'rm -rf "$repdir"' EXIT
+          for i in $(seq 1 "$iters"); do
+            if ! bats --print-output-on-failure --report-formatter tap --output "$repdir" \
+              --filter 'two writers at once|two takers of one stale lock' \
+              tests/test_duet_backup.bats </dev/null; then
+              echo "=== REPRODUCED on shard ${{ matrix.shard }} iter $i ==="
+              bash --version | head -n 1
+              mkdir --version | head -n 1
+              tar --version | head -n 1
+              sqlite3 --version
+              find --version | head -n 1
+              bats --version
+              nproc
+              exit 1
+            fi
+          done
+          echo "PASS shard ${{ matrix.shard }}: $iters iterations x 2 tests"
