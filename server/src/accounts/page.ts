@@ -4,7 +4,9 @@
 export const PAGE_HEADERS = {
   "content-type": "text/html; charset=utf-8",
   "cache-control": "no-store",
-  "referrer-policy": "no-referrer",
+  // Same-origin is required so browser form POSTs send the real Origin header;
+  // no-referrer causes browsers to send Origin: null, which sameOrigin rejects.
+  "referrer-policy": "same-origin",
   "x-frame-options": "DENY",
   "content-security-policy":
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
