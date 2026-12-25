@@ -486,6 +486,17 @@ git pull
 
 DB and team configs are preserved. Only scripts and assets are updated.
 
+GitHub forks do not copy upstream tags, so `install.sh` (`git describe`) can
+stamp an older-looking version string. Before installing or updating from a
+fork, add upstream and fetch its tags:
+
+```bash
+git remote add upstream https://github.com/fujibee/agmsg.git
+git fetch upstream --tags
+```
+
+Compare commits, not `VERSION` strings, to confirm two machines run the same code.
+
 ### Upgrading from 1.5.x
 
 `--update` does not enable agmsgd. If you have never run `agmsg daemon enable`, nothing changes: agmsgd stays off, and messaging keeps working exactly as it did on 1.5.x. If agmsgd is currently on, an update restarts it on the new version automatically; if `agmsg daemon status` still shows it stopped afterward, run `agmsg daemon start`. If you had turned it off yourself (`agmsg daemon disable`), it stays off through the update, as intended.
