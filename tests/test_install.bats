@@ -905,9 +905,11 @@ sqlite3 "$fake/run/install.db" "SELECT state FROM daemon_owner;" > "$fake/seen-s
 echo "agmsg daemon start: running"
 EOF
   chmod +x "$fake/scripts/daemon.sh"
-  ( sleep 2; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none';" ) 3>&- &
+  local stopper
+  ( sleep 2; sqlite3 "$fake/run/install.db" "UPDATE daemon_owner SET state='none';" ) </dev/null >/dev/null 2>&1 3>&- &
+  stopper=$!
   run bash -c 'set -u; source "$1"; agmsg_install_restart_daemon "$2"' _ "$fns" "$fake"
-  wait
+  wait "$stopper"
   [ "$status" -eq 0 ]
   [ "$(cat "$fake/seen-state")" = none ]
 }

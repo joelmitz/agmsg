@@ -236,14 +236,16 @@ _verify() {   # <root> <n>
 }
 
 cmd_restore() {
-  local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR")}" n bv out reasons="" first=1 seen=0
+  local root="${1:-$(agmsg_duet_backup_root "$SKILL_DIR")}" compare_ver="${2:-}" cur_ver n bv out reasons="" first=1 seen=0
+  cur_ver="$(_installed_version)"
+  case "$cur_ver" in *.*.*) ;; *) [ -z "$compare_ver" ] || cur_ver="$compare_ver" ;; esac
   root_for_gen="$root"
   EXPECTED_LOC="$(_expected_locator "$root")"
   _new_stage || { echo "cannot make a scratch directory under $(_tmp_base)" >&2; return 12; }
   for n in $(_generations); do
     seen=1
     bv="$(_manifest_get "$root/g$n.manifest" agmsg_version || true)"
-    if [ -n "$bv" ] && agmsg_version_newer "$bv" "$(_installed_version)"; then
+    if [ -n "$bv" ] && agmsg_version_newer "$bv" "$cur_ver"; then
       echo "this backup was written by agmsg $bv; install that version or newer" >&2
       return 11
     fi

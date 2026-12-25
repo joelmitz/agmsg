@@ -370,7 +370,9 @@ agmsg_install_duet_restore() {   # <skill_dir>
   agmsg_duet_has_generation "$root" || return 0
   rc=0
   : > "$skill/run/duet-restore-incomplete" 2>/dev/null
-  out="$(SKILL_DIR="$skill" bash "$skill/scripts/drivers/terminals/claude-code-remote/autobackup.sh" restore "$root" 2>&1)" || rc=$?
+  local cmp_ver=""
+  [ -f "$SCRIPT_DIR/VERSION" ] && cmp_ver="$(tr -d '[:space:]' < "$SCRIPT_DIR/VERSION" 2>/dev/null || true)"
+  out="$(SKILL_DIR="$skill" bash "$skill/scripts/drivers/terminals/claude-code-remote/autobackup.sh" restore "$root" "$cmp_ver" 2>&1)" || rc=$?
   { [ "$rc" -eq 0 ] || [ "$rc" -eq 11 ]; } && rm -f "$skill/run/duet-restore-incomplete"
   case "$rc" in
     0) echo "  ✓ restored this machine from the backup in $root (same device keys, teams and read marks as at the last backup); do not join or connect again" ;;
