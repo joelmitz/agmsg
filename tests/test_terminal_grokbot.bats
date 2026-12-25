@@ -140,14 +140,16 @@ teardown() { teardown_test_env; }
   run bash -c 'source "$1/scripts/lib/type-registry.sh"; source "$1/scripts/lib/skill-render.sh"; SCRIPT_DIR="$1" agmsg_render_skill grok-build agmsg "$2"' _ "$BATS_TEST_DIRNAME/.." "$out"
   [ "$status" -eq 0 ]
   local s; s="$(cat "$out")"
-  grep -Fq 'register yourself with whatever scheduler this host offers, every 5 minutes, one entry per team' <<<"$s"
-  grep -Fq 'agmsg daemon start` first' <<<"$s"
-  grep -Fq 'inbox.sh <team> <member>' <<<"$s"
-  grep -Fq 'check once that it is listed' <<<"$s"
-  grep -Fq 'say plainly in one sentence if the host offers no way to register it' <<<"$s"
-  grep -Fq 'add its line to the same routine' <<<"$s"
-  grep -Fq 'Run the routine with your shell every time; never turn it into a saved script, because a saved script can read a message but cannot answer it.' <<<"$s"
-  grep -Fq 'Each run checks first with `unread-count.sh <team> <member>` (it marks nothing read) and runs `inbox.sh` only in a run that will answer in the same run, so a run that cannot reply leaves the message unread for the next one.' <<<"$s"
+  grep -Fq '`host-setup.sh` in step 5 prints the routine to register.' <<<"$s"
+  # The routine text itself moved into scripts/host-setup.sh (grokbot branch).
+  local hs; hs="$(sed -n '/^  grokbot)$/,/^    ;;$/p' "$BATS_TEST_DIRNAME/../scripts/host-setup.sh")"
+  grep -Fq 'register this as one routine with your own scheduler, every 5 minutes, run by your shell each time (never as a saved script: a saved script can read a message but cannot answer it).' <<<"$hs"
+  grep -Fq 'Check once that it is listed.' <<<"$hs"
+  grep -Fq 'If this host offers no way to register it, say so in one plain line' <<<"$hs"
+  grep -Fq 'agmsg daemon start' <<<"$hs"
+  grep -Fq 'unread-count.sh $TEAM $MEMBER' <<<"$hs"
+  grep -Fq 'inbox.sh $TEAM $MEMBER' <<<"$hs"
+  grep -Fq 'A run that cannot answer leaves the messages unread for the next one.' <<<"$hs"
 }
 
 @test "grokbot: the terminal README says the same two things about the routine" {
