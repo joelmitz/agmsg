@@ -125,9 +125,12 @@ _fresh_stores() {
 
 # --- equivalence ----------------------------------------------------------------------------
 
-@test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories" {
+# Random histories, compared with the whole-history step. Each seed starts fresh stores and its own
+# RANDOM sequence, so the seeds are split over several tests: one test stays well inside the
+# per-test time limit on a slow runner, and every seed still runs.
+_equivalence_over_random_histories() {   # <seed>...
   local seed seq n r to roster page step
-  for seed in 11 23 37 41 59 67 73 89; do
+  for seed in "$@"; do
     RANDOM=$seed
     # fresh stores per seed
     _fresh_stores "$seed"
@@ -160,6 +163,22 @@ _fresh_stores() {
     _same $((step + 1)) "$roster" rename-bob
     _same $((step + 1)) "$roster"
   done
+}
+
+@test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories (seeds 11, 23)" {
+  _equivalence_over_random_histories 11 23
+}
+
+@test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories (seeds 37, 41)" {
+  _equivalence_over_random_histories 37 41
+}
+
+@test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories (seeds 59, 67)" {
+  _equivalence_over_random_histories 59 67
+}
+
+@test "read state: the new step gives the same frontiers and exact lists as the whole-history step, over random histories (seeds 73, 89)" {
+  _equivalence_over_random_histories 73 89
 }
 
 # --- idle skip ------------------------------------------------------------------------------
@@ -434,7 +453,9 @@ UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB' AND 
 
 _pins() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE(group_concat(agent||':'||bad||':'||kind,' '),'') FROM (SELECT * FROM sync_read_pin ORDER BY agent);"; }
 
-_random_pin_history() {
+# The same split as above: each seed is independent, and each half still has to show that the walk
+# kept pins of both kinds for the members that never read.
+_steps_with_members_that_never_read() {   # <seed>...
   local seed seq n r to roster page cur op holes hole rename pinned_seen=0 global_seen=0 own_seen=0 i p
   for seed in "$@"; do
     RANDOM=$seed
@@ -483,16 +504,16 @@ _random_pin_history() {
   [ "$own_seen" = 1 ]
 }
 
-@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 5 17)" {
-  _random_pin_history 5 17
+@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 5, 17)" {
+  _steps_with_members_that_never_read 5 17
 }
 
-@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 29 43)" {
-  _random_pin_history 29 43
+@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 29, 43)" {
+  _steps_with_members_that_never_read 29 43
 }
 
-@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 61 77)" {
-  _random_pin_history 61 77
+@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 61, 77)" {
+  _steps_with_members_that_never_read 61 77
 }
 
 @test "read state: a pin is dropped when its message is read, when a late row arrives below it, and when its member is renamed or removed" {
