@@ -5897,14 +5897,15 @@ _remote_handover_foreign_engine() {
     pid="${line%% *}"
     command="${line#* }"
     [ -n "$pid" ] && [ "$pid" != "$recorded" ] || continue
-    # The table was read once, before this team's own engine was stopped: only a process that is
-    # still there counts.
-    _agmsg_pid_alive_local "$pid" || continue
     # This install's engine script as a whole word, and exactly this team as the argument of
     # --team (or --team=<team>), wherever it sits among the other options: no pattern, so a dot
     # in a team name is a dot, and another install whose path merely contains this one's is not
-    # this install.
+    # this install. Text only, so it goes first: the presence check below can cost a ps for a
+    # pid that is gone, and the other teams' engines stopped earlier in this run are gone.
     _remote_cmdline_is_engine_of "$command" "$script" "$team" || continue
+    # The table was read once, before this team's own engine was stopped: only a process that is
+    # still there counts.
+    _agmsg_pid_alive_local "$pid" || continue
     unit=""
     if [ -r "/proc/$pid/cgroup" ]; then
       unit="$(sed -n 's#.*/\([^/]*\.service\)$#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)"
@@ -6173,10 +6174,10 @@ cmd_sync_mode() {
 }
 
 cmd_sync_start() {
+  [ -z "${1:-}" ] || agmsg_note_jq "$1"
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
   fi
-  [ -z "${1:-}" ] || agmsg_note_jq "$1"
   if [ "$(_remote_sync_mode)" = agmsgd ]; then _remote_sync_view start "${1:-}"; return; fi
   local team="${1:?Usage: remote.sh sync start <team>}" cfg connected_at disconnected_at \
     engine_state engine_pid started_pid ready_pid startup_nonce ready=0 i=0 \

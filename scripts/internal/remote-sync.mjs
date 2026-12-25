@@ -2823,7 +2823,13 @@ export function runDriver({ args, label, operation, parse, input, rosterFile, te
         windowsHide: true,
         detached: process.platform !== "win32",
       });
-      if (process.platform !== "win32" && child.pid) liveDriverGroups.add(child.pid);
+      // A driver that holds the team's registry lock is NOT put on the list the engine ends at exit: that
+      // driver releases the lock from its own trap, and the group kill is a SIGKILL, which runs no trap. An
+      // engine stopped while such a driver was between moving its holder record aside and removing the lock
+      // left `.config.lock` behind with no holder, and the next command for the team waited 10 s on it. It
+      // still leads its own group and ends by itself; only the storage drivers (a sqlite3 under them holds
+      // the store's writer lock) are ended with the engine.
+      if (process.platform !== "win32" && child.pid && !holdsRegistryLock) liveDriverGroups.add(child.pid);
       if (inputSupplied && process.platform === "win32") {
         // The child opens the file by name; this handle was only for the
         // unlink attempt in stageInput.
@@ -4735,7 +4741,8 @@ export { collectInstallBaseline, installChangedAgainst };
 // restart from a detached helper that outlives it. The helper notes the pid in
 // the team's pidfile (the predecessor's), then waits and runs
 // `remote.sh sync start`, again on a growing wait, until a start reports
-// "started" or reports an engine already running under a DIFFERENT pid (someone
+// "started", or says agmsgd runs the engine (`remote.sh sync start` answers "... running under
+// agmsgd (pid N)" for a team under sync mode agmsgd), or reports an engine already running under a DIFFERENT pid (someone
 // else restarted it). An "already running" under the predecessor's own pid only
 // means it has not exited yet, so that attempt is retried. A start that fails --
 // the update is still copying files, say -- is just another attempt; `sync
@@ -4774,6 +4781,7 @@ const standDownRestartScript = (polls, interval) => [
   '  [ "$rc" = 0 ] || continue',
   '  case "$out" in',
   '    *started*) note_up; exit 0 ;;',
+  '    *"running under agmsgd"*) note_up; exit 0 ;;',
   '    *already*running*) case "$out" in *"pid $old)"*) ;; *) note_up; exit 0 ;; esac ;;',
   '  esac',
   'done',

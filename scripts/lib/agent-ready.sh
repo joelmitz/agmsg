@@ -81,6 +81,8 @@
 # of paying the ro helper's 3 processes on every call inside the window.
 
 agmsg_agent_role_ready() {   # <skill_dir>
+  # `last` starts empty: with no backoff stamp yet the read below fails and leaves it as it was, and
+  # the callers run under set -u, where reading an unset one aborts the whole send or inbox.
   local sd="$1" t="" host stamp now last="" intent hb
   [ -n "$sd" ] && [ -f "$sd/run/install-terminal" ] || return 1
   { IFS= read -r t < "$sd/run/install-terminal"; } 2>/dev/null || true

@@ -97,7 +97,7 @@ _lock_take() {
       read -r host pid nonce epoch <<<"$tok"
       now="$(date +%s)"
       if [ "$host" = "$(_host_id)" ]; then
-        case "$pid" in ''|*[!0-9]*) ;; *) _agmsg_pid_alive "$pid" || judged=1 ;; esac
+        case "$pid" in ''|*[!0-9]*) ;; *) _agmsg_pid_alive_local "$pid" || judged=1 ;; esac
       else
         case "$epoch" in ''|*[!0-9]*) ;; *) [ $((now - epoch)) -gt "$stale" ] && judged=1 ;; esac
       fi
