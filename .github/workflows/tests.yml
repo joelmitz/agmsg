@@ -1042,7 +1042,10 @@ jobs:
     name: age-v1 contract
     needs: changes
     if: ${{ !cancelled() && github.event.action != 'closed' }}
-    runs-on: ubuntu-latest
+    # Pin Ubuntu to ubuntu-24.04 because ubuntu-latest (26.04) ships uutils coreutils 0.10.0,
+    # whose mkdir can exit 0 on concurrent creation of an existing lock directory.
+    # Revert once upstream fixes the mkdir lock race and this fork merges that fix.
+    runs-on: ubuntu-24.04
     # Was 10, sized for the vectors and one filtered test. This job now runs
     # every age-gated test -- about a hundred, across two files -- on top of a
     # go install, so the old cap would have turned a slow runner into a
@@ -1116,7 +1119,11 @@ jobs:
     name: storage contract (jsonl, ${{ matrix.os }})
     needs: changes
     if: ${{ !cancelled() && github.event.action != 'closed' }}
-    runs-on: ${{ (matrix.os == 'macos-latest' && needs.changes.outputs.contracts_needed == 'false') && 'ubuntu-latest' || matrix.os }}
+    # Keep matrix.os as 'ubuntu-latest' so the job/check name stays unchanged.
+    # Pin Ubuntu to ubuntu-24.04 because ubuntu-latest (26.04) ships uutils coreutils 0.10.0,
+    # whose mkdir can exit 0 on concurrent creation of an existing lock directory.
+    # Revert once upstream fixes the mkdir lock race and this fork merges that fix.
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || (matrix.os == 'macos-latest' && needs.changes.outputs.contracts_needed == 'false') && 'ubuntu-latest' || matrix.os }}
     timeout-minutes: 10
     strategy:
       # Both userlands — the jsonl driver shells out to jq/sed/sort/cksum/paste,
