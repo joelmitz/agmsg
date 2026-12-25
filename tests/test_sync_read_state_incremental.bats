@@ -434,9 +434,9 @@ UPDATE sync_read_members SET remote_server_seq='2' WHERE member_id='$M_BOB' AND 
 
 _pins() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE(group_concat(agent||':'||bad||':'||kind,' '),'') FROM (SELECT * FROM sync_read_pin ORDER BY agent);"; }
 
-@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step" {
+_random_pin_history() {
   local seed seq n r to roster page cur op holes hole rename pinned_seen=0 global_seen=0 own_seen=0 i p
-  for seed in 5 17 29 43 61 77; do
+  for seed in "$@"; do
     RANDOM=$seed
     _fresh_stores "$seed"
     n=$((20 + RANDOM % 10)); roster=""; page=""; holes=""
@@ -481,6 +481,18 @@ _pins() { sqlite3 "$(agmsg_db_path demo)" "SELECT COALESCE(group_concat(agent||'
   [ "$pinned_seen" = 1 ]
   [ "$global_seen" = 1 ]
   [ "$own_seen" = 1 ]
+}
+
+@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 5 17)" {
+  _random_pin_history 5 17
+}
+
+@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 29 43)" {
+  _random_pin_history 29 43
+}
+
+@test "read state: with members that never read, every step of a random history still gives the answers of the whole-history step (seeds 61 77)" {
+  _random_pin_history 61 77
 }
 
 @test "read state: a pin is dropped when its message is read, when a late row arrives below it, and when its member is renamed or removed" {
