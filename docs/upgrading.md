@@ -49,23 +49,41 @@ machine and `v1.2.0-29-…` on another, entirely from this.
 `--update` replaces files. Four long-lived processes can be running against the
 old ones. Only the first is handled for you.
 
-### 1. The sync engine — restarted for you, unless a supervisor owns it
+### 1. The sync engine — depends on who owns it (`agmsgd`, standalone, or systemd)
 
-`--update` snapshots which teams had a running engine *before* it rewrites
-anything, and afterwards restarts each of them on the new code through
-`remote.sh sync restart <team>` (#1288, fixes #963). Teams whose engine was not
-running are left stopped. A restart that fails is reported with the command to
-run by hand and does not abort the update.
+Current installs handle the sync engine in one of three ways after `--update`
+replaces the files (`install.sh:2323-2324`):
 
-This exists because the engine's own stand-down cannot be relied on for the
-update that introduces it. The engine detects that the install changed by
-comparing `scripts/` against a baseline taken **when the engine started**, so an
-engine started before that detector existed does not have it. Measured
-2026-08-23: after an update, an engine from the older code kept running
-`pull.import` cycles and had to be restarted by hand.
-
-**An engine held by an external supervisor is deliberately not touched.** When a
-systemd user unit owns the team, both `sync start` and `sync restart` refuse:
+- **Managed by `agmsgd` (`sync mode: agmsgd`).** When `run/install.db` records
+  `daemon_intent` as `on` (or when `--update` itself stopped a running `agmsgd`
+  whose intent was not explicitly `off`), `agmsg_install_restart_daemon()`
+  (`install.sh:619-675`) waits for the previous owner to leave `ready` (up to
+  25 s) or `stopping` (up to 30 s) and then starts the updated `agmsgd` via
+  `scripts/daemon.sh start` (retrying once on install-operation lock
+  contention). If `sync-mode` was `standalone` and neither explicitly chosen
+  (`run/sync-mode-chosen`) nor blocked by `daemon_intent = off`,
+  `agmsg_install_hand_over_to_agmsgd()` (`install.sh:499-575`) runs
+  `remote.sh sync mode agmsgd` to hand the engines over. If `agmsgd` already
+  manages sync, it prints `sync mode: agmsgd (kept as it was)` and starts the
+  new `agmsgd`, which starts the engines. Under `agmsgd` mode, confirm with
+  `agmsg daemon status` (look for a new `gen`) and `remote.sh status <team> --json`
+  (`engine_runner == "agmsgd"`, `engine_state == "running"`). On Linux/macOS,
+  do not use `remote-sync.sh once` as proof that the supervised engine is
+  delivering. Behavior of `agmsgd`-managed updates on Windows is **not yet
+  verified**.
+- **Standalone (`sync mode: standalone`).** `--update` snapshots which teams
+  had a running engine *before* rewriting anything, and afterwards restarts each
+  of them on the new code through `remote.sh sync restart <team>` (#1288, fixes
+  #963). Teams whose engine was not running are left stopped. A restart that
+  fails is reported with the command to run by hand and does not abort the
+  update. The engine also detects install changes by comparing `scripts/`
+  against a baseline taken **when the engine started**, so an engine started
+  before that detector existed does not stand down on its own (measured
+  2026-08-23: an older engine kept running `pull.import` cycles and had to be
+  restarted by hand).
+- **Held by an external supervisor (e.g. a systemd user unit).** `remote.sh`
+  deliberately refuses `sync mode`, `sync start`, `sync restart`, and `sync stop`
+  for a team owned by systemd (`scripts/remote.sh:5884, 6342, 6545, 6581`):
 
 ```
 agmsg: systemd owns team '<team>'; inspect or restart the user unit instead of sync restart
@@ -76,6 +94,11 @@ that `engine stale` immediately after an update is not by itself proof that a
 restart failed — check `remote.sh status <team>` before concluding anything, and
 see [send-verification.md](send-verification.md) for what that line does and does
 not establish.
+
+Note on `README.md`: the top-level `README.md` still contains an older line
+saying that `agmsgd` does not take over remote sync; in this version
+(`5953bd1d`), `agmsgd` *does* supervise remote sync engines when `sync mode` is
+`agmsgd` (see `install.sh:499-575, 619-675` and `scripts/daemon/sync-supervisor.mjs`).
 
 ### 2. The Claude Code watcher — always stops, and nothing restarts it
 
@@ -202,7 +225,9 @@ rather than adopting a guess.
 ## After the update
 
 - Verify what you restarted, rather than assuming the restart took:
-  `remote.sh status <team>`, `delivery.sh status <type> <project>`.
+  `remote.sh status <team>` (for `agmsgd` mode, use `--json` and confirm
+  `engine_runner == "agmsgd"` and `engine_state == "running"`),
+  `agmsg daemon status`, and `delivery.sh status <type> <project>`.
 - Re-run `delivery.sh set <mode> <type> <project>` in any project whose
   SessionStart/Stop hook entries were in fact dropped.
 - When upgrading more than one machine, do them one at a time and confirm the
