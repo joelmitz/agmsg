@@ -1227,8 +1227,11 @@ test('Windows tasklist failures and inconclusive outputs preserve agmsgd locks',
     { name: 'cr_only', body: 'printf \'\\r\\n\\r\\n\'\nexit 0\n', expectGone: false },
     { name: 'mixed_bad_row', body: 'printf \'"System","4","Services","0","128 K"\\r\\nERROR: truncated\\r\\n\'\nexit 0\n', expectGone: false },
     { name: 'bad_pid_suffix', body: 'printf \'"System","4abc","Services","0","128 K"\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'leading_zero_pid', body: 'printf \'"System","04","Services","0","128 K"\\r\\n\'\nexit 0\n', expectGone: false },
     { name: 'truncated_cols', body: 'printf \'"System","4",\\r\\n\'\nexit 0\n', expectGone: false },
     { name: 'mixed_truncated_row', body: 'printf \'"System","4","Services","0","128 K"\\r\\n"node.exe","123","Console"\'\nexit 0\n', expectGone: false },
+    { name: 'idle_row_present', body: 'printf \'"System Idle Process","0","Services","0","8 K"\\r\\n"System","4","Services","0","128 K"\\r\\n"node.exe","4242","Console","1","12,345 K"\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'idle_row_absent', body: 'printf \'"System Idle Process","0","Services","0","8 K"\\r\\n"System","4","Services","0","128 K"\\r\\n"tasklist.exe","9999","Console","1","4,096 K"\\r\\n\'\nexit 0\n', expectGone: true },
   ];
   for (const m of modes) {
     const dir = mkdtempSync(path.join(tmpdir(), `agmsg-tasklist-${m.name}-`));

@@ -177,7 +177,8 @@ _agmsg_lock_holder_dead() {
             if ($0 == "") next
             # tasklist /NH /FO CSV emits exactly 5 quoted fields:
             # "Image Name","PID","Session Name","Session#","Mem Usage"
-            if ($0 !~ /^"[^"]+","[1-9][0-9]*","[^"]*","[0-9]+","[^"]+"$/) {
+            # Allow PID 0 for System Idle Process while rejecting leading zeros.
+            if ($0 !~ /^"[^"]+","(0|[1-9][0-9]*)","[^"]*","[0-9]+","[^"]+"$/) {
               bad = 1; exit
             }
             n = split($0, parts, "\",\"")
