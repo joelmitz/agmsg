@@ -32,10 +32,13 @@ _AGMSG_STORAGE_SH=1
 
 # Ordinary operations on a non-daemon install pay only a file-existence check.
 # Watchers suppress this entry check in themselves and all child operations.
-_agmsg_entry_dir="${0%/*}"
-[ "$_agmsg_entry_dir" != "$0" ] || _agmsg_entry_dir=.
+# Windows の native な処理から呼ばれると $0 は `\` 区切りになる。
+_agmsg_entry="$0"
+case "$_agmsg_entry" in ([A-Za-z]:[\\/]*|\\\\*) _agmsg_entry="${_agmsg_entry//\\//}" ;; esac
+_agmsg_entry_dir="${_agmsg_entry%/*}"
+[ "$_agmsg_entry_dir" != "$_agmsg_entry" ] || _agmsg_entry_dir=.
 if [ "${AGMSG_DAEMON_NOTICE_SKIP:-0}" != 1 ] && [ -f "$_agmsg_entry_dir/../run/install.db" ]; then
-  case "${0##*/}" in daemon.sh|doctor.sh|delivery.sh|watch.sh|session-start.sh|session-end.sh|check-inbox.sh) ;; *)
+  case "${_agmsg_entry##*/}" in daemon.sh|doctor.sh|delivery.sh|watch.sh|session-start.sh|session-end.sh|check-inbox.sh) ;; *)
     if [ -f "$_agmsg_entry_dir/lib/daemon-state.sh" ]; then
       # shellcheck disable=SC1091
       source "$_agmsg_entry_dir/lib/daemon-state.sh"
@@ -44,7 +47,7 @@ if [ "${AGMSG_DAEMON_NOTICE_SKIP:-0}" != 1 ] && [ -f "$_agmsg_entry_dir/../run/i
     ;;
   esac
 fi
-unset _agmsg_entry_dir
+unset _agmsg_entry _agmsg_entry_dir
 
 # agmsg_db_path turns the team selector into a path segment, so it cannot do its
 # job without the shared name validator. Sourced here rather than left to each
