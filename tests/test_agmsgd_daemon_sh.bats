@@ -824,13 +824,14 @@ _wait_for_launches() {   # <at least>
   local db="$TEST_SKILL_DIR/run/install.db" state
   for state in starting stopping; do
     rm -f "$TEST_SKILL_DIR/launches"
-    sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = 99999999, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+    # fork: 前の周回で起こした daemon.sh start が DB を書いていることがあるので、ロックが空くのを待つ。
+    sqlite3 -cmd '.timeout 5000' "$db" "UPDATE daemon_intent SET desired = NULL, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = 99999999, started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now');"
     run _session_start
     _wait_for_launches 1
     [ "$(_launches)" = 1 ]
     # an old record whose pid is alive is not believed either
     rm -f "$TEST_SKILL_DIR/launches"
-    sqlite3 "$db" "UPDATE daemon_intent SET desired = NULL, op_gen = op_gen + 1, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = $$, started_at = '2020-01-01T00:00:00Z';"
+    sqlite3 -cmd '.timeout 5000' "$db" "UPDATE daemon_intent SET desired = NULL, op_gen = op_gen + 1, set_by = 'x', set_at = '2020-01-01T00:00:00Z'; UPDATE daemon_owner SET state = '$state', executor_pid = $$, started_at = '2020-01-01T00:00:00Z';"
     run _session_start
     _wait_for_launches 1
     [ "$(_launches)" = 1 ]
