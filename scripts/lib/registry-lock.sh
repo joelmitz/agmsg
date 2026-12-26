@@ -158,15 +158,35 @@ _agmsg_lock_same_host() {
 # process waits and reports contention instead of breaking a lock whose number
 # now belongs to a stranger. Fencing the number with a start time is the third
 # piece of #865 and is not in this change.
+# Choose the PID namespace for a lock holder record.
+# Bash writers record $$ (MSYS PID on Windows), whereas agmsgd records Node's
+# process.pid (native Windows PID on Windows). Asking _agmsg_pid_alive_local
+# about a native Windows PID can falsely report a live agmsgd as gone.
+_agmsg_lock_holder_alive() {
+  local pid="$1" cmd="${2:-}"
+  if [ "$cmd" = "agmsgd" ]; then
+    _agmsg_pid_valid "$pid" || return 1
+    _agmsg_pid_alive "$pid"
+    return $?
+  fi
+  _agmsg_pid_valid "$pid" 2147483647 || return 1
+  _agmsg_pid_alive_local "$pid"
+}
+
 _agmsg_lock_holder_gone() {
-  local lock="$1" pid host
+  local lock="$1" pid host cmd
   [ -f "$lock.holder" ] || return 1
   _agmsg_lock_load_liveness || return 1
   pid="$(sed -n 's/^pid //p' "$lock.holder" 2>/dev/null | head -1)"
   host="$(sed -n 's/^host //p' "$lock.holder" 2>/dev/null | head -1)"
-  _agmsg_pid_valid "$pid" 2147483647 || return 1
+  cmd="$(sed -n 's/^command //p' "$lock.holder" 2>/dev/null | head -1)"
+  if [ "$cmd" = "agmsgd" ]; then
+    _agmsg_pid_valid "$pid" || return 1
+  else
+    _agmsg_pid_valid "$pid" 2147483647 || return 1
+  fi
   _agmsg_lock_same_host "$host" || return 1
-  _agmsg_pid_alive_local "$pid" && return 1
+  _agmsg_lock_holder_alive "$pid" "$cmd" && return 1
   return 0
 }
 
@@ -195,12 +215,18 @@ _agmsg_lock_holder_gone() {
 # lock, which is why the caller checks `_agmsg_lock_holder_gone` first: the
 # cheap read filters the common case, and this is the judgement that counts.
 _agmsg_lock_break_dead() {
-  local lock="$1" claimed="$1.dead.$$.${RANDOM:-0}" pid host
+  local lock="$1" claimed="$1.dead.$$.${RANDOM:-0}" pid host cmd pid_ok=0
   _agmsg_lock_load_liveness || return 1
   mv "$lock.holder" "$claimed" 2>/dev/null || return 1
   pid="$(sed -n 's/^pid //p' "$claimed" 2>/dev/null | head -1)"
   host="$(sed -n 's/^host //p' "$claimed" 2>/dev/null | head -1)"
-  if ! _agmsg_pid_valid "$pid" 2147483647 || ! _agmsg_lock_same_host "$host" || _agmsg_pid_alive_local "$pid"; then
+  cmd="$(sed -n 's/^command //p' "$claimed" 2>/dev/null | head -1)"
+  if [ "$cmd" = "agmsgd" ]; then
+    _agmsg_pid_valid "$pid" && pid_ok=1
+  else
+    _agmsg_pid_valid "$pid" 2147483647 && pid_ok=1
+  fi
+  if [ "$pid_ok" -ne 1 ] || ! _agmsg_lock_same_host "$host" || _agmsg_lock_holder_alive "$pid" "$cmd"; then
     # Alive, or nothing here can say otherwise. Put it back — the next reader
     # must still find out who the lock says is holding it.
     mv "$claimed" "$lock.holder" 2>/dev/null || true

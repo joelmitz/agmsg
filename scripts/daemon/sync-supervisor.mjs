@@ -45,13 +45,16 @@
 // No secret is on the child's command line, and nothing here reads or logs a
 // capability URL: only team names, states, pids and timestamps are written.
 
-import { execFileSync, spawn as nodeSpawn } from "node:child_process";
+import { execFile, execFileSync, spawn as nodeSpawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { logLine } from "./log.mjs";
 import { defaultCmdline, EXIT_SYNC_HELD, isEngineCommand, readEngineLock } from "../internal/engine-lock.mjs";
+
+const REGISTRY_LOCK_LIB = join(dirname(fileURLToPath(import.meta.url)), "..", "lib", "registry-lock.sh");
 
 // Same value as EXIT_SYNC_CONFIG_MISSING in internal/remote-sync.mjs (the engine is
 // not imported here: it is a program, not a module of the daemon).
@@ -63,6 +66,8 @@ export const STALL_MS = 15 * 60_000;
 export const KILL_GRACE_MS = 5_000;
 export const HELD_RETRY_MS = 30_000;
 export const LOCK_RETRY_MS = 5_000;
+export const STALE_LOCK_CHECK_MS = 30_000;
+export const STALE_LOCK_TIMEOUT_MS = 10_000;
 export const UNLOCK_RETRY_MS = 5 * 60_000;
 export const SAY_AGAIN_MS = 30 * 60_000;
 // After the last open wait for a fetch-mode team ends, its engine runs this much longer, so a wait
@@ -253,6 +258,17 @@ export function defaultSignalGroup(pid, signal, { platform = process.platform, r
   kill(-pid, signal);
 }
 
+function defaultBreakStaleLock(lockLibPath, lockDir, { timeoutMs = STALE_LOCK_TIMEOUT_MS, env = process.env } = {}) {
+  const libArg = process.platform === "win32" ? lockLibPath.replaceAll("\\", "/") : lockLibPath;
+  const lockArg = process.platform === "win32" ? lockDir.replaceAll("\\", "/") : lockDir;
+  const script = 'source "$1" || exit 1; _agmsg_lock_holder_gone "$2" || exit 2; _agmsg_lock_break_dead "$2" || exit 3; exit 0';
+  return new Promise(resolve => {
+    execFile("bash", ["-c", script, "_", libArg, lockArg], { timeout: timeoutMs, windowsHide: true, env }, error => {
+      resolve(!error);
+    });
+  });
+}
+
 export function createSyncSupervisor({
   installRoot,
   now = Date.now,
@@ -269,7 +285,8 @@ export function createSyncSupervisor({
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { DEMAND_GRACE_MS, FETCH_KILL_MS, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, ...limits };
+  const L = { DEMAND_GRACE_MS, FETCH_KILL_MS, LOCK_RETRY_MS, STALE_LOCK_CHECK_MS, STALE_LOCK_TIMEOUT_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, ...limits };
+  const breakStaleLock = limits.breakStaleLock ?? defaultBreakStaleLock;
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
@@ -286,7 +303,8 @@ export function createSyncSupervisor({
     let entry = teams.get(team);
     if (!entry) {
       entry = { team, state: "starting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
-        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, configMtime: null, stopRequested: false, removed: null };
+        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, configMtime: null, stopRequested: false, removed: null,
+        lockBusySince: null, lastStaleCheckAt: null };
       teams.set(team, entry);
     }
     return entry;
@@ -403,18 +421,55 @@ export function createSyncSupervisor({
   // .owner marker and holder record), so that checking for a running engine,
   // starting one and publishing the pidfile cannot interleave with a command
   // starting an engine at the same moment.
-  async function withTeamLock(team, fn) {
+  function tryTakeLockDir(lockDir) {
+    mkdirSync(lockDir);
+    try { closeSync(openSync(join(lockDir, ".owner"), "wx", 0o600)); }
+    catch (error) { try { rmdirSync(lockDir); } catch { /* ignore */ } throw error; }
+  }
+
+  async function withTeamLock(team, fn, entry = null) {
     const lockDir = join(root, "teams", team, ".config.lock");
     const holderPath = `${lockDir}.holder`;
     // One try, never a wait: teams are polled one after another, so a team whose lock
     // another command holds must not delay the others. It is asked again on the next poll.
     try {
-      mkdirSync(lockDir);
-      try { closeSync(openSync(join(lockDir, ".owner"), "wx", 0o600)); }
-      catch (error) { try { rmdirSync(lockDir); } catch { /* ignore */ } throw error; }
+      tryTakeLockDir(lockDir);
     } catch (error) {
       if (error?.code !== "EEXIST") return { locked: false, why: error.code ?? error.message };
-      return { locked: false, busy: true, why: "held by another command" };
+      const t = now();
+      if (entry) {
+        if (entry.lockBusySince === null) {
+          entry.lockBusySince = t;
+          return { locked: false, busy: true, why: "held by another command" };
+        }
+        const elapsedBusy = t - entry.lockBusySince;
+        const sinceLastCheck = entry.lastStaleCheckAt === null ? Infinity : t - entry.lastStaleCheckAt;
+        if (elapsedBusy >= L.STALE_LOCK_CHECK_MS && sinceLastCheck >= L.STALE_LOCK_CHECK_MS && existsSync(holderPath)) {
+          entry.lastStaleCheckAt = t;
+          const broke = await breakStaleLock(REGISTRY_LOCK_LIB, lockDir, { timeoutMs: L.STALE_LOCK_TIMEOUT_MS, env });
+          if (broke) {
+            log(`sync: ${team}: broke a stale registry lock whose recorded holder is gone`);
+            try {
+              tryTakeLockDir(lockDir);
+              entry.lockBusySince = null;
+              entry.lastStaleCheckAt = null;
+            } catch (retryError) {
+              if (retryError?.code !== "EEXIST") return { locked: false, why: retryError.code ?? retryError.message };
+              return { locked: false, busy: true, why: "held by another command" };
+            }
+          } else {
+            return { locked: false, busy: true, why: "held by another command" };
+          }
+        } else {
+          return { locked: false, busy: true, why: "held by another command" };
+        }
+      } else {
+        return { locked: false, busy: true, why: "held by another command" };
+      }
+    }
+    if (entry) {
+      entry.lockBusySince = null;
+      entry.lastStaleCheckAt = null;
     }
     const token = randomBytes(16).toString("hex");
     try { writeFileSync(holderPath, `token ${token}\npid ${process.pid}\ncommand agmsgd\nhost ${hostname()}\n`); } catch { /* the lock is held by the mkdir regardless */ }
@@ -511,7 +566,7 @@ export function createSyncSupervisor({
   }
 
   async function start(entry) {
-    const result = await withTeamLock(entry.team, () => startLocked(entry));
+    const result = await withTeamLock(entry.team, () => startLocked(entry), entry);
     if (result.locked) return;
     if (result.busy) { entry.nextRetryAt = now() + L.LOCK_RETRY_MS; return; }
     failStart(entry, `could not take the team lock (${result.why})`);

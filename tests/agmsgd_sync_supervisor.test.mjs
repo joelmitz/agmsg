@@ -1020,3 +1020,117 @@ test('roundSince: a round written by anything but this engine process does not c
   assert.equal(h.supervisor.roundSince('od', asked2).ok, true);
   release2();
 });
+
+test('a stale registry lock whose recorded holder is gone is broken after the check interval and sync starts', async (t) => {
+  const { hostname } = await import('node:os');
+  const h = harness(t);
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  // Pick a pid guaranteed not to be running (spawn and reap a short-lived process).
+  const { spawnSync } = await import('node:child_process');
+  const deadPid = spawnSync('bash', ['-c', 'echo $$'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(`${lockDir}.holder`, `token deadtoken\npid ${deadPid}\ncommand roster-sync-driver.sh\nhost ${hostname()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'first sight waits for the stale-lock check interval');
+  assert.equal(existsSync(lockDir), true);
+  h.advance(30_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'dead holder lock should be broken and sync started');
+  assert.equal(existsSync(lockDir), false);
+  assert.equal(existsSync(`${lockDir}.holder`), false);
+  assert.ok(h.lines.some((line) => /broke a stale registry lock/u.test(line)), 'breaking a stale lock is logged');
+});
+
+test('locks with a live holder, another host, no holder record, or invalid pid are never broken', async (t) => {
+  const { hostname } = await import('node:os');
+  const cases = [
+    { name: 'live holder', holder: `token t1\npid ${process.pid}\ncommand agmsgd\nhost ${hostname()}\n` },
+    { name: 'live bash holder', holder: `token t2\npid ${process.pid}\ncommand roster-sync-driver.sh\nhost ${hostname()}\n` },
+    { name: 'other host', holder: `token t3\npid 999999\ncommand roster-sync-driver.sh\nhost other-host.invalid\n` },
+    { name: 'no holder', holder: null },
+    { name: 'non-numeric pid', holder: `token t4\npid notanumber\ncommand roster-sync-driver.sh\nhost ${hostname()}\n` },
+    { name: 'zero pid', holder: `token t5\npid 0\ncommand roster-sync-driver.sh\nhost ${hostname()}\n` },
+  ];
+  for (const c of cases) {
+    const h = harness(t);
+    const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+    mkdirSync(lockDir);
+    writeFileSync(path.join(lockDir, '.owner'), '');
+    if (c.holder !== null) writeFileSync(`${lockDir}.holder`, c.holder);
+    await h.supervisor.pollOnce();
+    h.advance(30_000);
+    await h.supervisor.pollOnce();
+    assert.equal(h.spawned.length, 0, `${c.name}: must not start`);
+    assert.equal(existsSync(lockDir), true, `${c.name}: must keep lock dir`);
+    if (c.holder !== null) assert.equal(existsSync(`${lockDir}.holder`), true, `${c.name}: must keep holder`);
+  }
+});
+
+test('stale lock check is throttled and never runs on every 5s retry', async (t) => {
+  const { hostname } = await import('node:os');
+  let checks = 0;
+  const h = harness(t, {
+    supervisor: {
+      limits: {
+        breakStaleLock: async () => { checks += 1; return false; },
+      },
+    },
+  });
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  writeFileSync(`${lockDir}.holder`, `token t\npid 999999\ncommand roster-sync-driver.sh\nhost ${hostname()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(checks, 0, 'initial contention does not call bash');
+  h.advance(10_000);
+  await h.supervisor.pollOnce();
+  assert.equal(checks, 0, 'before interval elapsed, does not call bash');
+  h.advance(20_000);
+  await h.supervisor.pollOnce();
+  assert.equal(checks, 1, 'calls once when interval elapses');
+  h.advance(5_000);
+  await h.supervisor.pollOnce();
+  assert.equal(checks, 1, 'does not call again on next 5s retry');
+  h.advance(25_000);
+  await h.supervisor.pollOnce();
+  assert.equal(checks, 2, 'calls again after another full interval');
+});
+
+test('stale lock break preserves a successor lock if the holder changes during judgement', async (t) => {
+  const { hostname } = await import('node:os');
+  const h = harness(t);
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  const liveHolder = `token new-live\npid ${process.pid}\ncommand agmsgd\nhost ${hostname()}\n`;
+  let replaced = false;
+  const supervisorWithRace = createSyncSupervisor({
+    installRoot: h.root,
+    now: () => h.clock.t,
+    spawnProcess: () => { throw new Error('must not spawn when successor holds lock'); },
+    log: (m) => h.lines.push(m),
+    isAlive: (pid) => h.alive.has(pid),
+    cmdlineOf: () => '',
+    limits: {
+      breakStaleLock: async (libPath, dir) => {
+        if (!replaced) {
+          replaced = true;
+          writeFileSync(`${dir}.holder`, liveHolder);
+        }
+        const { execFile } = await import('node:child_process');
+        const script = 'source "$1" || exit 1; _agmsg_lock_holder_gone "$2" || exit 2; _agmsg_lock_break_dead "$2" || exit 3; exit 0';
+        return new Promise((resolve) => {
+          execFile('bash', ['-c', script, '_', libPath, dir], { timeout: 10_000, windowsHide: true }, (error) => resolve(!error));
+        });
+      },
+    },
+  });
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  writeFileSync(`${lockDir}.holder`, `token old-dead\npid 999999\ncommand roster-sync-driver.sh\nhost ${hostname()}\n`);
+  await supervisorWithRace.pollOnce();
+  h.advance(30_000);
+  await supervisorWithRace.pollOnce();
+  assert.equal(replaced, true);
+  assert.equal(existsSync(lockDir), true, 'successor lock dir must survive');
+  assert.equal(readFileSync(`${lockDir}.holder`, 'utf8'), liveHolder, 'successor holder must survive');
+});
