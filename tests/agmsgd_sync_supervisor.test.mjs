@@ -1226,6 +1226,9 @@ test('Windows tasklist failures and inconclusive outputs preserve agmsgd locks',
     { name: 'unrecognized', body: 'printf \'unexpected text\\r\\n\'\nexit 0\n', expectGone: false },
     { name: 'cr_only', body: 'printf \'\\r\\n\\r\\n\'\nexit 0\n', expectGone: false },
     { name: 'mixed_bad_row', body: 'printf \'"System","4","Services","0","128 K"\\r\\nERROR: truncated\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'bad_pid_suffix', body: 'printf \'"System","4abc","Services","0","128 K"\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'truncated_cols', body: 'printf \'"System","4",\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'mixed_truncated_row', body: 'printf \'"System","4","Services","0","128 K"\\r\\n"node.exe","123","Console"\'\nexit 0\n', expectGone: false },
   ];
   for (const m of modes) {
     const dir = mkdtempSync(path.join(tmpdir(), `agmsg-tasklist-${m.name}-`));

@@ -170,21 +170,31 @@ _agmsg_lock_holder_dead() {
       MINGW*|MSYS*|UCRT*|CLANG*)
         out="$(MSYS_NO_PATHCONV=1 tasklist /NH /FO CSV 2>/dev/null)" || rc=$?
         [ "$rc" -eq 0 ] || return 1
-        local seen_csv=0
-        while IFS= read -r line; do
-          line="${line%$'\r'}"
-          [ -n "$line" ] || continue
-          case "$line" in
-            \"*\",\"$pid\",*) return 1 ;;
-            \"*\",\"[0-9]*\",*) seen_csv=1 ;;
-            *) return 1 ;;
-          esac
-        done <<TASKLIST_OUT
-$out
-TASKLIST_OUT
-        # Require at least one well-formed CSV process row and no unrecognized lines
-        # (locale-independent; rejects empty, CRLF-only, or error text responses).
-        [ "$seen_csv" -eq 1 ] && return 0
+        local verdict
+        verdict="$(printf '%s\n' "$out" | awk -v want="$pid" '
+          {
+            sub(/\r$/, "")
+            if ($0 == "") next
+            # tasklist /NH /FO CSV emits exactly 5 quoted fields:
+            # "Image Name","PID","Session Name","Session#","Mem Usage"
+            if ($0 !~ /^"[^"]+","[1-9][0-9]*","[^"]*","[0-9]+","[^"]+"$/) {
+              bad = 1; exit
+            }
+            n = split($0, parts, "\",\"")
+            if (n != 5) { bad = 1; exit }
+            p = parts[2]
+            if (length(p) > 10 || (length(p) == 10 && p > "4294967295")) {
+              bad = 1; exit
+            }
+            seen = 1
+            if (p == want) { found = 1; exit }
+          }
+          END {
+            if (bad || found || !seen) print "unknown"
+            else print "gone"
+          }
+        ')"
+        [ "$verdict" = "gone" ] && return 0
         return 1
         ;;
     esac
