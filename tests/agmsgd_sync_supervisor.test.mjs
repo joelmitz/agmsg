@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -26,6 +27,27 @@ function addTeam(root, team, { connected = true } = {}) {
     remote_binding: { endpoint: SECRET_ENDPOINT, connected_at: '2026-11-30T00:00:00Z', disconnected_at: connected ? null : '2026-11-30T01:00:00Z' },
   }));
 }
+
+// 古い lock の確認は実物の bash が裏で走るので、固定の時間ではなく、そのプロセスの終了を待つ。
+// execFile を包むだけで、実行する内容は変えない。
+function trackStaleChecks(t) {
+  const childProcess = createRequire(import.meta.url)('node:child_process');
+  const realExecFile = childProcess.execFile;
+  const checks = [];
+  const mocked = t.mock.method(childProcess, 'execFile', (file, args, options, callback) => {
+    if (!args.some((arg) => String(arg).endsWith('registry-lock.sh'))) return realExecFile(file, args, options, callback);
+    let child;
+    checks.push(new Promise((resolve) => {
+      child = realExecFile(file, args, options, (...result) => { callback(...result); resolve(); });
+    }));
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mocked.mock.restore(); syncBuiltinESMExports(); });
+  return checks;
+}
+// 確認が終わったあとの supervisor 側の後処理を走らせる。
+const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 function harness(t, options = {}) {
   const root = install(t, options);
@@ -1023,6 +1045,7 @@ test('roundSince: a round written by anything but this engine process does not c
 
 test('a stale registry lock whose recorded holder is gone is broken after the check interval and sync starts', async (t) => {
   const { hostname } = await import('node:os');
+  const checks = trackStaleChecks(t);
   const h = harness(t);
   const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
   mkdirSync(lockDir);
@@ -1038,10 +1061,10 @@ test('a stale registry lock whose recorded holder is gone is broken after the ch
   await h.supervisor.pollOnce();
   assert.equal(h.spawned.length, 0, 'starts background check without blocking pollOnce');
   // Wait for the background bash check to finish, then poll again.
-  for (let i = 0; i < 40 && existsSync(lockDir); i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  await new Promise((resolve) => setTimeout(resolve, 25));
+  await settle();
+  assert.equal(checks.length, 1, 'one stale-lock check was started');
+  await checks[0];
+  await settle();
   h.advance(5_000);
   await h.supervisor.pollOnce();
   assert.equal(h.spawned.length, 1, 'dead holder lock should be broken and sync started on next poll');
@@ -1113,7 +1136,9 @@ test('locks with a live holder, another host, no holder record, or invalid pid a
     { name: 'non-numeric pid', holder: `token t4\npid notanumber\ncommand roster-sync-driver.sh\nhost ${hostname()}\n` },
     { name: 'zero pid', holder: `token t5\npid 0\ncommand roster-sync-driver.sh\nhost ${hostname()}\n` },
   ];
+  const checks = trackStaleChecks(t);
   for (const c of cases) {
+    checks.length = 0;
     const h = harness(t);
     const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
     mkdirSync(lockDir);
@@ -1122,7 +1147,10 @@ test('locks with a live holder, another host, no holder record, or invalid pid a
     await h.supervisor.pollOnce();
     h.advance(30_000);
     await h.supervisor.pollOnce();
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await settle();
+    assert.equal(checks.length, c.holder === null ? 0 : 1, `${c.name}: stale-lock check runs only with a holder record`);
+    await Promise.all(checks);
+    await settle();
     h.advance(5_000);
     await h.supervisor.pollOnce();
     assert.equal(h.spawned.length, 0, `${c.name}: must not start`);
@@ -1171,6 +1199,7 @@ test('stale lock break preserves a successor lock if the holder changes between 
   const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
   const liveHolder = `token new-live\npid ${process.pid}\ncommand agmsgd\nhost ${hostname()}\n`;
   let sawGoneThenReplaced = false;
+  let checkDone = null;
   const supervisorWithRace = createSyncSupervisor({
     installRoot: h.root,
     now: () => h.clock.t,
@@ -1179,7 +1208,7 @@ test('stale lock break preserves a successor lock if the holder changes between 
     isAlive: (pid) => h.alive.has(pid),
     cmdlineOf: () => '',
     limits: {
-      breakStaleLock: async (libPath, dir) => {
+      breakStaleLock: (libPath, dir) => {
         // First confirm _agmsg_lock_holder_gone sees the old dead holder, then swap in a live
         // successor BEFORE _agmsg_lock_break_dead claims and re-checks the holder.
         const script = [
@@ -1189,12 +1218,13 @@ test('stale lock break preserves a successor lock if the holder changes between 
           '_agmsg_lock_break_dead "$2" && exit 4',
           'exit 0',
         ].join('; ');
-        return new Promise((resolve) => {
+        checkDone = new Promise((resolve) => {
           execFile('bash', ['-c', script, '_', libPath, dir, liveHolder], { windowsHide: true }, (error) => {
             if (!error) sawGoneThenReplaced = true;
             resolve(Boolean(error && error.code === 4));
           });
         });
+        return checkDone;
       },
     },
   });
@@ -1204,7 +1234,10 @@ test('stale lock break preserves a successor lock if the holder changes between 
   await supervisorWithRace.pollOnce();
   h.advance(30_000);
   await supervisorWithRace.pollOnce();
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  await settle();
+  assert.ok(checkDone, 'the stale-lock check was started');
+  await checkDone;
+  await settle();
   h.advance(5_000);
   await supervisorWithRace.pollOnce();
   assert.equal(sawGoneThenReplaced, true, 'must pass initial gone check and refuse to break swapped live successor');
