@@ -1020,3 +1020,243 @@ test('roundSince: a round written by anything but this engine process does not c
   assert.equal(h.supervisor.roundSince('od', asked2).ok, true);
   release2();
 });
+
+test('a stale registry lock whose recorded holder is gone is broken after the check interval and sync starts', async (t) => {
+  const { hostname } = await import('node:os');
+  const h = harness(t);
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  // Pick a pid guaranteed not to be running (spawn and reap a short-lived process).
+  const { spawnSync } = await import('node:child_process');
+  const deadPid = spawnSync('bash', ['-c', 'echo $$'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(`${lockDir}.holder`, `token deadtoken\npid ${deadPid}\ncommand roster-sync-driver.sh\nhost ${hostname()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'first sight waits for the stale-lock check interval');
+  assert.equal(existsSync(lockDir), true);
+  h.advance(30_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0, 'starts background check without blocking pollOnce');
+  // Wait for the background bash check to finish, then poll again.
+  for (let i = 0; i < 40 && existsSync(lockDir); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  h.advance(5_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'dead holder lock should be broken and sync started on next poll');
+  assert.equal(existsSync(lockDir), false);
+  assert.equal(existsSync(`${lockDir}.holder`), false);
+  assert.ok(h.lines.some((line) => /broke a stale registry lock/u.test(line)), 'breaking a stale lock is logged');
+});
+
+test('a slow stale-lock check for one team never blocks another team in the same poll', async (t) => {
+  const { hostname } = await import('node:os');
+  let releaseCheck;
+  const checkStarted = new Promise((resolve) => {
+    // placeholder replaced below
+    void resolve;
+  });
+  void checkStarted;
+  let started = false;
+  const h = harness(t, {
+    teams: ['alpha', 'beta'],
+    supervisor: {
+      limits: {
+        breakStaleLock: async () => {
+          started = true;
+          await new Promise((resolve) => { releaseCheck = resolve; });
+          return false;
+        },
+      },
+    },
+  });
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  writeFileSync(`${lockDir}.holder`, `token t\npid 999999\ncommand roster-sync-driver.sh\nhost ${hostname()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'beta already started on first poll');
+  h.advance(30_000);
+  const began = Date.now();
+  await h.supervisor.pollOnce();
+  assert.ok(Date.now() - began < 500, 'pollOnce must not wait on alpha stale-lock check');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(started, true, 'alpha background check started');
+  // Another poll while still running must not start a second check.
+  h.advance(30_000);
+  await h.supervisor.pollOnce();
+  releaseCheck();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+});
+
+test('locks with a live holder, another host, no holder record, or invalid pid are never broken', async (t) => {
+  const { hostname } = await import('node:os');
+  const { spawn } = await import('node:child_process');
+  const liveBash = spawn('bash', ['-c', 'echo $$; sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { try { liveBash.kill('SIGKILL'); } catch { /* already gone */ } });
+  const liveBashPid = await new Promise((resolve, reject) => {
+    let out = '';
+    liveBash.stdout.setEncoding('utf8');
+    liveBash.stdout.on('data', (chunk) => {
+      out += chunk;
+      const line = out.split(/\r?\n/u)[0]?.trim();
+      if (line) resolve(line);
+    });
+    liveBash.on('error', reject);
+  });
+  const cases = [
+    { name: 'live holder', holder: `token t1\npid ${process.pid}\ncommand agmsgd\nhost ${hostname()}\n` },
+    { name: 'live bash holder', holder: `token t2\npid ${liveBashPid}\ncommand roster-sync-driver.sh\nhost ${hostname()}\n` },
+    { name: 'other host', holder: `token t3\npid 999999\ncommand roster-sync-driver.sh\nhost other-host.invalid\n` },
+    { name: 'no holder', holder: null },
+    { name: 'non-numeric pid', holder: `token t4\npid notanumber\ncommand roster-sync-driver.sh\nhost ${hostname()}\n` },
+    { name: 'zero pid', holder: `token t5\npid 0\ncommand roster-sync-driver.sh\nhost ${hostname()}\n` },
+  ];
+  for (const c of cases) {
+    const h = harness(t);
+    const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+    mkdirSync(lockDir);
+    writeFileSync(path.join(lockDir, '.owner'), '');
+    if (c.holder !== null) writeFileSync(`${lockDir}.holder`, c.holder);
+    await h.supervisor.pollOnce();
+    h.advance(30_000);
+    await h.supervisor.pollOnce();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    h.advance(5_000);
+    await h.supervisor.pollOnce();
+    assert.equal(h.spawned.length, 0, `${c.name}: must not start`);
+    assert.equal(existsSync(lockDir), true, `${c.name}: must keep lock dir`);
+    if (c.holder !== null) assert.equal(existsSync(`${lockDir}.holder`), true, `${c.name}: must keep holder`);
+  }
+});
+
+test('stale lock check is throttled and never runs on every 5s retry', async (t) => {
+  const { hostname } = await import('node:os');
+  let checks = 0;
+  const h = harness(t, {
+    supervisor: {
+      limits: {
+        breakStaleLock: async () => { checks += 1; return false; },
+      },
+    },
+  });
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  writeFileSync(`${lockDir}.holder`, `token t\npid 999999\ncommand roster-sync-driver.sh\nhost ${hostname()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(checks, 0, 'initial contention does not call bash');
+  h.advance(10_000);
+  await h.supervisor.pollOnce();
+  assert.equal(checks, 0, 'before interval elapsed, does not call bash');
+  h.advance(20_000);
+  await h.supervisor.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(checks, 1, 'calls once when interval elapses');
+  h.advance(5_000);
+  await h.supervisor.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(checks, 1, 'does not call again on next 5s retry');
+  h.advance(25_000);
+  await h.supervisor.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(checks, 2, 'calls again after another full interval');
+});
+
+test('stale lock break preserves a successor lock if the holder changes between initial check and claim', async (t) => {
+  const { hostname } = await import('node:os');
+  const { execFile } = await import('node:child_process');
+  const h = harness(t);
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  const liveHolder = `token new-live\npid ${process.pid}\ncommand agmsgd\nhost ${hostname()}\n`;
+  let sawGoneThenReplaced = false;
+  const supervisorWithRace = createSyncSupervisor({
+    installRoot: h.root,
+    now: () => h.clock.t,
+    spawnProcess: () => { throw new Error('must not spawn when successor holds lock'); },
+    log: (m) => h.lines.push(m),
+    isAlive: (pid) => h.alive.has(pid),
+    cmdlineOf: () => '',
+    limits: {
+      breakStaleLock: async (libPath, dir) => {
+        // First confirm _agmsg_lock_holder_gone sees the old dead holder, then swap in a live
+        // successor BEFORE _agmsg_lock_break_dead claims and re-checks the holder.
+        const script = [
+          'source "$1" || exit 1',
+          '_agmsg_lock_holder_gone "$2" || exit 2',
+          'printf "%s" "$3" > "$2.holder"',
+          '_agmsg_lock_break_dead "$2" && exit 4',
+          'exit 0',
+        ].join('; ');
+        return new Promise((resolve) => {
+          execFile('bash', ['-c', script, '_', libPath, dir, liveHolder], { windowsHide: true }, (error) => {
+            if (!error) sawGoneThenReplaced = true;
+            resolve(Boolean(error && error.code === 4));
+          });
+        });
+      },
+    },
+  });
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  writeFileSync(`${lockDir}.holder`, `token old-dead\npid 999999\ncommand roster-sync-driver.sh\nhost ${hostname()}\n`);
+  await supervisorWithRace.pollOnce();
+  h.advance(30_000);
+  await supervisorWithRace.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  h.advance(5_000);
+  await supervisorWithRace.pollOnce();
+  assert.equal(sawGoneThenReplaced, true, 'must pass initial gone check and refuse to break swapped live successor');
+  assert.equal(existsSync(lockDir), true, 'successor lock dir must survive');
+  assert.equal(readFileSync(`${lockDir}.holder`, 'utf8'), liveHolder, 'successor holder must survive');
+});
+
+test('Windows tasklist failures and inconclusive outputs preserve agmsgd locks', async (t) => {
+  const { hostname } = await import('node:os');
+  const { chmodSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const libPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'lib', 'registry-lock.sh');
+  const modes = [
+    { name: 'present', body: 'printf \'"System","4","Services","0","128 K"\\r\\n"node.exe","4242","Console","1","12,345 K"\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'absent', body: 'printf \'"System","4","Services","0","128 K"\\r\\n"tasklist.exe","9999","Console","1","4,096 K"\\r\\n\'\nexit 0\n', expectGone: true },
+    { name: 'failed', body: 'exit 1\n', expectGone: false },
+    { name: 'empty', body: 'exit 0\n', expectGone: false },
+    { name: 'unrecognized', body: 'printf \'unexpected text\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'cr_only', body: 'printf \'\\r\\n\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'mixed_bad_row', body: 'printf \'"System","4","Services","0","128 K"\\r\\nERROR: truncated\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'bad_pid_suffix', body: 'printf \'"System","4abc","Services","0","128 K"\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'leading_zero_pid', body: 'printf \'"System","04","Services","0","128 K"\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'truncated_cols', body: 'printf \'"System","4",\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'mixed_truncated_row', body: 'printf \'"System","4","Services","0","128 K"\\r\\n"node.exe","123","Console"\'\nexit 0\n', expectGone: false },
+    { name: 'idle_row_present', body: 'printf \'"System Idle Process","0","Services","0","8 K"\\r\\n"System","4","Services","0","128 K"\\r\\n"node.exe","4242","Console","1","12,345 K"\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'idle_row_absent', body: 'printf \'"System Idle Process","0","Services","0","8 K"\\r\\n"System","4","Services","0","128 K"\\r\\n"tasklist.exe","9999","Console","1","4,096 K"\\r\\n\'\nexit 0\n', expectGone: true },
+  ];
+  for (const m of modes) {
+    const dir = mkdtempSync(path.join(tmpdir(), `agmsg-tasklist-${m.name}-`));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const binDir = path.join(dir, 'bin');
+    mkdirSync(binDir);
+    const fakeTasklist = path.join(binDir, 'tasklist');
+    writeFileSync(fakeTasklist, `#!/usr/bin/env bash\n${m.body}`);
+    chmodSync(fakeTasklist, 0o755);
+    const lockDir = path.join(dir, '.config.lock');
+    mkdirSync(lockDir);
+    writeFileSync(path.join(lockDir, '.owner'), '');
+    writeFileSync(`${lockDir}.holder`, `token t\npid 4242\ncommand agmsgd\nhost ${hostname()}\n`);
+    const env = { ...process.env, MSYSTEM: 'MINGW64', PATH: `${binDir}:${process.env.PATH}` };
+    const gone = spawnSync('bash', ['-c', 'source "$1" && _agmsg_lock_holder_gone "$2"', '_', libPath, lockDir], { env, encoding: 'utf8' });
+    const brk = spawnSync('bash', ['-c', 'source "$1" && _agmsg_lock_break_dead "$2"', '_', libPath, lockDir], { env, encoding: 'utf8' });
+    if (m.expectGone) {
+      assert.equal(gone.status, 0, `${m.name}: _agmsg_lock_holder_gone should report dead`);
+      assert.equal(brk.status, 0, `${m.name}: _agmsg_lock_break_dead should break dead lock`);
+      assert.equal(existsSync(lockDir), false, `${m.name}: lock dir should be removed`);
+    } else {
+      assert.notEqual(gone.status, 0, `${m.name}: _agmsg_lock_holder_gone must preserve lock`);
+      assert.notEqual(brk.status, 0, `${m.name}: _agmsg_lock_break_dead must preserve lock`);
+      assert.equal(existsSync(lockDir), true, `${m.name}: lock dir must remain`);
+      assert.equal(existsSync(`${lockDir}.holder`), true, `${m.name}: holder must remain`);
+    }
+  }
+});

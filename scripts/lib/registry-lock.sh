@@ -158,16 +158,64 @@ _agmsg_lock_same_host() {
 # process waits and reports contention instead of breaking a lock whose number
 # now belongs to a stranger. Fencing the number with a start time is the third
 # piece of #865 and is not in this change.
+# Returns 0 only when the recorded holder is positively confirmed dead;
+# returns 1 when alive, invalid, or the liveness query failed/was inconclusive.
+# Bash writers record $$ (MSYS PID on Windows), whereas agmsgd records Node's
+# process.pid (native Windows PID on Windows).
+_agmsg_lock_holder_dead() {
+  local pid="$1" cmd="${2:-}" out="" rc=0 line
+  if [ "$cmd" = "agmsgd" ]; then
+    _agmsg_pid_valid "$pid" || return 1
+    case "${MSYSTEM:-}" in
+      MINGW*|MSYS*|UCRT*|CLANG*)
+        out="$(MSYS_NO_PATHCONV=1 tasklist /NH /FO CSV 2>/dev/null)" || rc=$?
+        [ "$rc" -eq 0 ] || return 1
+        local verdict
+        verdict="$(printf '%s\n' "$out" | awk -v want="$pid" '
+          {
+            sub(/\r$/, "")
+            if ($0 == "") next
+            # tasklist /NH /FO CSV emits exactly 5 quoted fields:
+            # "Image Name","PID","Session Name","Session#","Mem Usage"
+            # Allow PID 0 for System Idle Process while rejecting leading zeros.
+            if ($0 !~ /^"[^"]+","(0|[1-9][0-9]*)","[^"]*","[0-9]+","[^"]+"$/) {
+              bad = 1; exit
+            }
+            n = split($0, parts, "\",\"")
+            if (n != 5) { bad = 1; exit }
+            p = parts[2]
+            if (length(p) > 10 || (length(p) == 10 && p > "4294967295")) {
+              bad = 1; exit
+            }
+            seen = 1
+            if (p == want) { found = 1; exit }
+          }
+          END {
+            if (bad || found || !seen) print "unknown"
+            else print "gone"
+          }
+        ')"
+        [ "$verdict" = "gone" ] && return 0
+        return 1
+        ;;
+    esac
+    _agmsg_pid_alive_local "$pid" && return 1
+    return 0
+  fi
+  _agmsg_pid_valid "$pid" 2147483647 || return 1
+  _agmsg_pid_alive_local "$pid" && return 1
+  return 0
+}
+
 _agmsg_lock_holder_gone() {
-  local lock="$1" pid host
+  local lock="$1" pid host cmd
   [ -f "$lock.holder" ] || return 1
   _agmsg_lock_load_liveness || return 1
   pid="$(sed -n 's/^pid //p' "$lock.holder" 2>/dev/null | head -1)"
   host="$(sed -n 's/^host //p' "$lock.holder" 2>/dev/null | head -1)"
-  _agmsg_pid_valid "$pid" 2147483647 || return 1
+  cmd="$(sed -n 's/^command //p' "$lock.holder" 2>/dev/null | head -1)"
   _agmsg_lock_same_host "$host" || return 1
-  _agmsg_pid_alive_local "$pid" && return 1
-  return 0
+  _agmsg_lock_holder_dead "$pid" "$cmd"
 }
 
 # Break a lock whose recorded holder is gone.
@@ -195,12 +243,13 @@ _agmsg_lock_holder_gone() {
 # lock, which is why the caller checks `_agmsg_lock_holder_gone` first: the
 # cheap read filters the common case, and this is the judgement that counts.
 _agmsg_lock_break_dead() {
-  local lock="$1" claimed="$1.dead.$$.${RANDOM:-0}" pid host
+  local lock="$1" claimed="$1.dead.$$.${RANDOM:-0}" pid host cmd
   _agmsg_lock_load_liveness || return 1
   mv "$lock.holder" "$claimed" 2>/dev/null || return 1
   pid="$(sed -n 's/^pid //p' "$claimed" 2>/dev/null | head -1)"
   host="$(sed -n 's/^host //p' "$claimed" 2>/dev/null | head -1)"
-  if ! _agmsg_pid_valid "$pid" 2147483647 || ! _agmsg_lock_same_host "$host" || _agmsg_pid_alive_local "$pid"; then
+  cmd="$(sed -n 's/^command //p' "$claimed" 2>/dev/null | head -1)"
+  if ! _agmsg_lock_same_host "$host" || ! _agmsg_lock_holder_dead "$pid" "$cmd"; then
     # Alive, or nothing here can say otherwise. Put it back — the next reader
     # must still find out who the lock says is holding it.
     mv "$claimed" "$lock.holder" 2>/dev/null || true
