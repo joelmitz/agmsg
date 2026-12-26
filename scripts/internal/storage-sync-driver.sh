@@ -15,7 +15,9 @@
 #   14  the loaded storage driver has no such operation
 set -euo pipefail
 
-SCRIPT_DIR="$(_d="$0"; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
+# Node の native な処理は Windows では `\` 区切りで呼ぶので、ドライブ文字か UNC で
+# 始まるパスだけ `/` に直してから切り出す（プロセスは増やさない）。
+SCRIPT_DIR="$(_d="$0"; case "$_d" in ([A-Za-z]:[\\/]*|\\\\*) _d="${_d//\\//}" ;; esac; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 export SKILL_DIR
 # shellcheck disable=SC1091
