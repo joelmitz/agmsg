@@ -168,22 +168,24 @@ _agmsg_lock_holder_dead() {
     _agmsg_pid_valid "$pid" || return 1
     case "${MSYSTEM:-}" in
       MINGW*|MSYS*|UCRT*|CLANG*)
-        out="$(MSYS_NO_PATHCONV=1 tasklist /FI "PID eq $pid" /NH /FO CSV 2>/dev/null)" || rc=$?
+        out="$(MSYS_NO_PATHCONV=1 tasklist /NH /FO CSV 2>/dev/null)" || rc=$?
         [ "$rc" -eq 0 ] || return 1
-        [ -n "$out" ] || return 1
-        # Any CSV process row means either the target is alive or the output is inconclusive.
+        local seen_csv=0
         while IFS= read -r line; do
           line="${line%$'\r'}"
           [ -n "$line" ] || continue
           case "$line" in
             \"*\",\"$pid\",*) return 1 ;;
-            \"*\",\"[0-9]*\",*) return 1 ;;
+            \"*\",\"[0-9]*\",*) seen_csv=1 ;;
+            *) return 1 ;;
           esac
         done <<TASKLIST_OUT
 $out
 TASKLIST_OUT
-        # Non-empty rc=0 output with no CSV process rows (locale-independent).
-        return 0
+        # Require at least one well-formed CSV process row and no unrecognized lines
+        # (locale-independent; rejects empty, CRLF-only, or error text responses).
+        [ "$seen_csv" -eq 1 ] && return 0
+        return 1
         ;;
     esac
     _agmsg_pid_alive_local "$pid" && return 1

@@ -1219,11 +1219,13 @@ test('Windows tasklist failures and inconclusive outputs preserve agmsgd locks',
   const { fileURLToPath } = await import('node:url');
   const libPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'lib', 'registry-lock.sh');
   const modes = [
-    { name: 'present', body: 'echo \'"node.exe","4242","Console","1","12,345 K"\'\nexit 0\n', expectGone: false },
-    { name: 'absent', body: 'echo \'INFO: No tasks are running which match the specified criteria.\'\nexit 0\n', expectGone: true },
+    { name: 'present', body: 'printf \'"System","4","Services","0","128 K"\\r\\n"node.exe","4242","Console","1","12,345 K"\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'absent', body: 'printf \'"System","4","Services","0","128 K"\\r\\n"tasklist.exe","9999","Console","1","4,096 K"\\r\\n\'\nexit 0\n', expectGone: true },
     { name: 'failed', body: 'exit 1\n', expectGone: false },
     { name: 'empty', body: 'exit 0\n', expectGone: false },
-    { name: 'other_row', body: 'echo \'"node.exe","9999","Console","1","12,345 K"\'\nexit 0\n', expectGone: false },
+    { name: 'unrecognized', body: 'printf \'unexpected text\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'cr_only', body: 'printf \'\\r\\n\\r\\n\'\nexit 0\n', expectGone: false },
+    { name: 'mixed_bad_row', body: 'printf \'"System","4","Services","0","128 K"\\r\\nERROR: truncated\\r\\n\'\nexit 0\n', expectGone: false },
   ];
   for (const m of modes) {
     const dir = mkdtempSync(path.join(tmpdir(), `agmsg-tasklist-${m.name}-`));
