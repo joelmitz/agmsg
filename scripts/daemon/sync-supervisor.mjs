@@ -258,12 +258,15 @@ export function defaultSignalGroup(pid, signal, { platform = process.platform, r
   kill(-pid, signal);
 }
 
-function defaultBreakStaleLock(lockLibPath, lockDir, { timeoutMs = STALE_LOCK_TIMEOUT_MS, env = process.env } = {}) {
+function defaultBreakStaleLock(lockLibPath, lockDir, { env = process.env } = {}) {
   const libArg = process.platform === "win32" ? lockLibPath.replaceAll("\\", "/") : lockLibPath;
   const lockArg = process.platform === "win32" ? lockDir.replaceAll("\\", "/") : lockDir;
+  // Never kill mid-check with execFile's timeout: once _agmsg_lock_break_dead moves
+  // .config.lock.holder to .dead.*, killing the child leaves a holderless lock that
+  // nothing will reclaim. The check runs in the background so pollOnce never waits.
   const script = 'source "$1" || exit 1; _agmsg_lock_holder_gone "$2" || exit 2; _agmsg_lock_break_dead "$2" || exit 3; exit 0';
   return new Promise(resolve => {
-    execFile("bash", ["-c", script, "_", libArg, lockArg], { timeout: timeoutMs, windowsHide: true, env }, error => {
+    execFile("bash", ["-c", script, "_", libArg, lockArg], { windowsHide: true, env }, error => {
       resolve(!error);
     });
   });
@@ -304,7 +307,7 @@ export function createSyncSupervisor({
     if (!entry) {
       entry = { team, state: "starting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
         nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, configMtime: null, stopRequested: false, removed: null,
-        lockBusySince: null, lastStaleCheckAt: null };
+        lockBusySince: null, lastStaleCheckAt: null, staleLockCheck: null };
       teams.set(team, entry);
     }
     return entry;
@@ -442,13 +445,13 @@ export function createSyncSupervisor({
           entry.lockBusySince = t;
           return { locked: false, busy: true, why: "held by another command" };
         }
-        const elapsedBusy = t - entry.lockBusySince;
-        const sinceLastCheck = entry.lastStaleCheckAt === null ? Infinity : t - entry.lastStaleCheckAt;
-        if (elapsedBusy >= L.STALE_LOCK_CHECK_MS && sinceLastCheck >= L.STALE_LOCK_CHECK_MS && existsSync(holderPath)) {
-          entry.lastStaleCheckAt = t;
-          const broke = await breakStaleLock(REGISTRY_LOCK_LIB, lockDir, { timeoutMs: L.STALE_LOCK_TIMEOUT_MS, env });
+        if (entry.staleLockCheck) {
+          if (!entry.staleLockCheck.done) {
+            return { locked: false, busy: true, why: "held by another command" };
+          }
+          const { broke } = entry.staleLockCheck;
+          entry.staleLockCheck = null;
           if (broke) {
-            log(`sync: ${team}: broke a stale registry lock whose recorded holder is gone`);
             try {
               tryTakeLockDir(lockDir);
               entry.lockBusySince = null;
@@ -461,6 +464,21 @@ export function createSyncSupervisor({
             return { locked: false, busy: true, why: "held by another command" };
           }
         } else {
+          const elapsedBusy = t - entry.lockBusySince;
+          const sinceLastCheck = entry.lastStaleCheckAt === null ? Infinity : t - entry.lastStaleCheckAt;
+          if (elapsedBusy >= L.STALE_LOCK_CHECK_MS && sinceLastCheck >= L.STALE_LOCK_CHECK_MS && existsSync(holderPath)) {
+            entry.lastStaleCheckAt = t;
+            const check = { done: false, broke: false };
+            entry.staleLockCheck = check;
+            Promise.resolve()
+              .then(() => breakStaleLock(REGISTRY_LOCK_LIB, lockDir, { env }))
+              .then(broke => {
+                check.broke = Boolean(broke);
+                if (check.broke) log(`sync: ${team}: broke a stale registry lock whose recorded holder is gone`);
+              })
+              .catch(() => { check.broke = false; })
+              .finally(() => { check.done = true; });
+          }
           return { locked: false, busy: true, why: "held by another command" };
         }
       } else {
@@ -470,6 +488,7 @@ export function createSyncSupervisor({
     if (entry) {
       entry.lockBusySince = null;
       entry.lastStaleCheckAt = null;
+      entry.staleLockCheck = null;
     }
     const token = randomBytes(16).toString("hex");
     try { writeFileSync(holderPath, `token ${token}\npid ${process.pid}\ncommand agmsgd\nhost ${hostname()}\n`); } catch { /* the lock is held by the mkdir regardless */ }

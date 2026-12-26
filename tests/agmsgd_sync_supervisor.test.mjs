@@ -1036,10 +1036,58 @@ test('a stale registry lock whose recorded holder is gone is broken after the ch
   assert.equal(existsSync(lockDir), true);
   h.advance(30_000);
   await h.supervisor.pollOnce();
-  assert.equal(h.spawned.length, 1, 'dead holder lock should be broken and sync started');
+  assert.equal(h.spawned.length, 0, 'starts background check without blocking pollOnce');
+  // Wait for the background bash check to finish, then poll again.
+  for (let i = 0; i < 40 && existsSync(lockDir); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  h.advance(5_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'dead holder lock should be broken and sync started on next poll');
   assert.equal(existsSync(lockDir), false);
   assert.equal(existsSync(`${lockDir}.holder`), false);
   assert.ok(h.lines.some((line) => /broke a stale registry lock/u.test(line)), 'breaking a stale lock is logged');
+});
+
+test('a slow stale-lock check for one team never blocks another team in the same poll', async (t) => {
+  const { hostname } = await import('node:os');
+  let releaseCheck;
+  const checkStarted = new Promise((resolve) => {
+    // placeholder replaced below
+    void resolve;
+  });
+  void checkStarted;
+  let started = false;
+  const h = harness(t, {
+    teams: ['alpha', 'beta'],
+    supervisor: {
+      limits: {
+        breakStaleLock: async () => {
+          started = true;
+          await new Promise((resolve) => { releaseCheck = resolve; });
+          return false;
+        },
+      },
+    },
+  });
+  const lockDir = path.join(h.root, 'teams', 'alpha', '.config.lock');
+  mkdirSync(lockDir);
+  writeFileSync(path.join(lockDir, '.owner'), '');
+  writeFileSync(`${lockDir}.holder`, `token t\npid 999999\ncommand roster-sync-driver.sh\nhost ${hostname()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'beta already started on first poll');
+  h.advance(30_000);
+  const began = Date.now();
+  await h.supervisor.pollOnce();
+  assert.ok(Date.now() - began < 500, 'pollOnce must not wait on alpha stale-lock check');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(started, true, 'alpha background check started');
+  // Another poll while still running must not start a second check.
+  h.advance(30_000);
+  await h.supervisor.pollOnce();
+  releaseCheck();
+  await new Promise((resolve) => setTimeout(resolve, 20));
 });
 
 test('locks with a live holder, another host, no holder record, or invalid pid are never broken', async (t) => {
@@ -1060,6 +1108,9 @@ test('locks with a live holder, another host, no holder record, or invalid pid a
     if (c.holder !== null) writeFileSync(`${lockDir}.holder`, c.holder);
     await h.supervisor.pollOnce();
     h.advance(30_000);
+    await h.supervisor.pollOnce();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    h.advance(5_000);
     await h.supervisor.pollOnce();
     assert.equal(h.spawned.length, 0, `${c.name}: must not start`);
     assert.equal(existsSync(lockDir), true, `${c.name}: must keep lock dir`);
@@ -1088,12 +1139,15 @@ test('stale lock check is throttled and never runs on every 5s retry', async (t)
   assert.equal(checks, 0, 'before interval elapsed, does not call bash');
   h.advance(20_000);
   await h.supervisor.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(checks, 1, 'calls once when interval elapses');
   h.advance(5_000);
   await h.supervisor.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(checks, 1, 'does not call again on next 5s retry');
   h.advance(25_000);
   await h.supervisor.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(checks, 2, 'calls again after another full interval');
 });
 
@@ -1119,7 +1173,7 @@ test('stale lock break preserves a successor lock if the holder changes during j
         const { execFile } = await import('node:child_process');
         const script = 'source "$1" || exit 1; _agmsg_lock_holder_gone "$2" || exit 2; _agmsg_lock_break_dead "$2" || exit 3; exit 0';
         return new Promise((resolve) => {
-          execFile('bash', ['-c', script, '_', libPath, dir], { timeout: 10_000, windowsHide: true }, (error) => resolve(!error));
+          execFile('bash', ['-c', script, '_', libPath, dir], { windowsHide: true }, (error) => resolve(!error));
         });
       },
     },
@@ -1129,6 +1183,9 @@ test('stale lock break preserves a successor lock if the holder changes during j
   writeFileSync(`${lockDir}.holder`, `token old-dead\npid 999999\ncommand roster-sync-driver.sh\nhost ${hostname()}\n`);
   await supervisorWithRace.pollOnce();
   h.advance(30_000);
+  await supervisorWithRace.pollOnce();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  h.advance(5_000);
   await supervisorWithRace.pollOnce();
   assert.equal(replaced, true);
   assert.equal(existsSync(lockDir), true, 'successor lock dir must survive');
