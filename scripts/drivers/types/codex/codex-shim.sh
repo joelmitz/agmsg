@@ -165,8 +165,8 @@ command_name="$(first_non_option "$@" || true)"
 # pass straight through to the real Codex -- `--version` included -- do not
 # need its answer.
 
-# 先頭の位置引数だけを求める。意味が分からないオプションを飛ばすと、
-# その値をプロンプトと見誤って後続のサブコマンドを見落とす。
+# Find the first positional argument. Stop at an unknown option: its value
+# could look like a prompt and hide a subcommand that follows it.
 codex_local_tui_operand() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -183,8 +183,8 @@ codex_local_tui_operand() {
   done
 }
 
-# 対応するオプションとサブコマンドは、起動に選んだ実体のヘルプで確認する。
-# pipefail により、ヘルプを出した実体が失敗した場合もそのまま起動する。
+# Check the selected binary's help for the option and its subcommands.
+# With pipefail, a failed help command leaves the original launch arguments intact.
 codex_supports_local_no_daemon() {
   local operand="$1"
   "$real_codex" --help 2>/dev/null | AGMSG_CODEX_OPERAND="$operand" LC_ALL=C awk '
@@ -211,8 +211,8 @@ codex_in_windows_herdr_pane() (
   _herdr_bare_ok "${HERDR_PANE_ID:-}"
 )
 
-# 共有常駐のツールは最初に起動した pane の環境を継承する。
-# Windows の Herdr では通常のローカル TUI も専用の app-server で起動する。
+# Tools run by the shared app server inherit its starter pane's environment.
+# Run local TUIs in Windows Herdr panes with their own app server.
 exec_plain_launch() {
   local operand
   if [ -r "$SCRIPT_DIR/../../../lib/windows-elevation.sh" ]; then
