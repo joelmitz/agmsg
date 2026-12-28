@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Node の native な処理は Windows では `\` 区切りで呼ぶので、ドライブ文字か UNC で
-# 始まるパスだけ `/` に直してから切り出す（プロセスは増やさない）。
+# Node passes native paths on Windows (`\` separators). Only paths that start
+# with a drive letter or are UNC get normalized; no extra process is started.
 SCRIPT_DIR="$(_d="$0"; case "$_d" in ([A-Za-z]:[\\/]*|\\\\*) _d="${_d//\\//}" ;; esac; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck disable=SC1091

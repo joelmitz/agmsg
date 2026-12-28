@@ -49,9 +49,10 @@
   echo "$output" | grep -qE '(^|[^0-9])fail 0([^0-9]|$)'
 }
 
-# Node は Windows で `\` 区切りの絶対パスをスクリプトと roster ファイルに使う。
-# Windows では実物のパスで実行する。POSIX では `\` を含む名前のファイルは
-# `bash` で開けるので、`C:\agmsg\...` という名前の写しを置いて同じ経路を通す。
+# Node on Windows hands the drivers absolute paths with `\` separators, both for
+# the script itself and for the roster file. On Windows these run with real native
+# paths. On POSIX a file name may contain `\`, so a copy literally named
+# `C:\agmsg\...` sends bash down the same path.
 _native_layout() {
   local root="$BATS_TEST_DIRNAME/.."
   case "$OSTYPE" in
@@ -76,7 +77,7 @@ _native_layout() {
   esac
 }
 
-# `bash -x` の出力から、代入された値を取り出す。
+# Read the value of an assignment from the `bash -x` output.
 _traced() {
   printf '%s\n' "$output" | sed -n "s/^+ $1=//p" | head -n 1 | tr -d "'\r"
 }
@@ -84,7 +85,8 @@ _traced() {
 @test "driver-input: roster driver resolves its own and the roster directory from backslash paths" {
   _native_layout
   cd "$BATS_TEST_TMPDIR"
-  # 時間の上限に不正値を渡すと、場所を割り出した後、lock の前に exit 15 で終わる。
+  # An invalid time budget makes the driver exit 15 after both directories are
+  # resolved and before the lock is taken.
   AGMSG_SYNC_LOCAL_ROSTER_FILE="$NATIVE_CONFIG" AGMSG_ROSTER_SYNC_TIMEOUT_S=x \
     run bash -x "$NATIVE_ROSTER_DRIVER" prepare t server remote 1
   [ "$status" -eq 15 ] || { printf '%s\n' "$output" >&3; false; }
