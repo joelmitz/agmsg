@@ -185,7 +185,7 @@ codex_local_tui_operand() {
 
 # Check the selected binary's help for the option and its subcommands.
 # With pipefail, a failed help command leaves the original launch arguments intact.
-codex_supports_local_no_daemon() {
+codex_local_launch_support() {
   local operand="$1"
   "$real_codex" --help 2>/dev/null | AGMSG_CODEX_OPERAND="$operand" LC_ALL=C awk '
     BEGIN { operand = ENVIRON["AGMSG_CODEX_OPERAND"] }
@@ -200,7 +200,11 @@ codex_supports_local_no_daemon() {
       }
     }
     /^[[:space:]]+--no-daemon([[:space:]]|$)/ { supported = 1 }
-    END { exit !(supported && (operand == "" || operand == "resume" || (listed && !command))) }
+    /^[[:space:]]+--remote([[:space:]]|$)/ { remote = 1 }
+    END {
+      if (!supported || !(operand == "" || operand == "resume" || (listed && !command))) exit 1
+      print (remote ? "shared" : "isolated")
+    }
   '
 }
 
@@ -211,18 +215,46 @@ codex_in_windows_herdr_pane() (
   _herdr_bare_ok "${HERDR_PANE_ID:-}"
 )
 
-# Tools run by the shared app server inherit its starter pane's environment.
-# Run local TUIs in Windows Herdr panes with their own app server.
+exec_windows_shared_launch() {
+  local name value exclusions="${MSYS2_ARG_CONV_EXCL:-}"
+  local overrides=()
+  for name in HERDR_PANE_ID HERDR_BIN_PATH HERDR_ENV HERDR_TAB_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID; do
+    value="${!name:-}"
+    [ -n "$value" ] || continue
+    case "$value" in
+      *"'"*|*'"'*|*[[:cntrl:]]*) return 1 ;;
+    esac
+    overrides+=("--config=shell_environment_policy.set.$name='$value'")
+  done
+  command -v jq >/dev/null 2>&1 || return 1
+  "$real_codex" app-server daemon version 2>/dev/null |
+    jq -es 'length == 1 and (.[0] | type == "object" and .status == "running")' >/dev/null 2>&1 || return 1
+  if [ "$exclusions" != '*' ]; then
+    exclusions="${exclusions:+$exclusions;}unix://;--config=shell_environment_policy.set.HERDR_"
+  fi
+  MSYS2_ARG_CONV_EXCL="$exclusions" exec "$real_codex" --remote unix:// "${overrides[@]}" "$@"
+}
+
+# Tools inherit the shared server's environment unless the client supplies
+# its own pane. A failed probe must not start a shared server from this pane.
 exec_plain_launch() {
-  local operand
+  local operand support elevation
   if [ -r "$SCRIPT_DIR/../../../lib/windows-elevation.sh" ]; then
     # shellcheck disable=SC1091
     . "$SCRIPT_DIR/../../../lib/windows-elevation.sh"
-    if agmsg_codex_plain_launch_wants_no_daemon "$@"; then
-      if codex_supports_local_no_daemon ""; then exec "$real_codex" --no-daemon "$@"; fi
-    elif codex_in_windows_herdr_pane && agmsg_codex_plain_launch_allows_no_daemon "$@" \
-        && operand="$(codex_local_tui_operand "$@")" && codex_supports_local_no_daemon "$operand"; then
-      exec "$real_codex" --no-daemon "$@"
+    if agmsg_codex_plain_launch_allows_no_daemon "$@"; then
+      if agmsg_windows_shell_elevated; then
+        if codex_local_launch_support "" >/dev/null; then exec "$real_codex" --no-daemon "$@"; fi
+      else
+        elevation=$?
+        if codex_in_windows_herdr_pane && operand="$(codex_local_tui_operand "$@")" \
+            && support="$(codex_local_launch_support "$operand")"; then
+          if [ "$elevation" -eq 1 ] && [ "$support" = shared ]; then
+            exec_windows_shared_launch "$@" || :
+          fi
+          exec "$real_codex" --no-daemon "$@"
+        fi
+      fi
     fi
   fi
   exec "$real_codex" "$@"

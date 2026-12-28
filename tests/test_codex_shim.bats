@@ -6,7 +6,8 @@ setup() {
   setup_test_env
   export TEST_PROJECT="$(mktemp -d)"
   export CALL_LOG="$TEST_PROJECT/calls.log"
-  unset HERDR_ENV HERDR_PANE_ID AGMSG_WINDOWS_ELEVATED
+  unset HERDR_ENV HERDR_PANE_ID HERDR_BIN_PATH HERDR_TAB_ID HERDR_SOCKET_PATH HERDR_WORKSPACE_ID
+  unset AGMSG_WINDOWS_ELEVATED MSYS2_ARG_CONV_EXCL TEST_CODEX_DAEMON
   export TEST_CODEX_HELP=supported
 
   export FAKE_CODEX="$TEST_PROJECT/real-codex"
@@ -15,11 +16,25 @@ setup() {
 if [ "$#" = 1 ] && [ "$1" = --help ]; then
   case "$TEST_CODEX_HELP" in
     broken) printf '  --no-daemon\n'; exit 1 ;;
-    supported|old)
+    supported|no-remote|old)
       printf 'Commands:\n  resume  Resume a session\n  fork    Fork a session\n  queue   Queue a message\n  future  Another command\n\nOptions:\n'
-      [ "$TEST_CODEX_HELP" != supported ] || printf '  --no-daemon  Run without a shared app server\n'
+      [ "$TEST_CODEX_HELP" = old ] || printf '  --no-daemon  Run without a shared app server\n'
+      [ "$TEST_CODEX_HELP" != supported ] || printf '  --remote <ADDRESS>  Attach to a shared app server\n'
       exit 0 ;;
   esac
+fi
+if [ "$*" = 'app-server daemon version' ]; then
+  printf 'probe\n' >> "$CALL_LOG"
+  case "${TEST_CODEX_DAEMON:-stopped}" in
+    running) printf '{"status":"running"}\n' ;;
+    stopped) printf '{"status":"not-running"}\n' ;;
+    invalid) printf '{"status":"running"}{"status":"running"}\n' ;;
+    failed) printf '{"status":"running"}\n'; exit 1 ;;
+  esac
+  exit 0
+fi
+if [ "${TEST_CODEX_DAEMON:-}" = running ] && [ "$1" = --remote ]; then
+  printf 'conversion exclusions <%s>\n' "${MSYS2_ARG_CONV_EXCL:-}" >> "$CALL_LOG"
 fi
 printf 'real-codex' >> "$CALL_LOG"
 for arg in "$@"; do
@@ -675,7 +690,7 @@ windows_herdr_shim() {
   chmod +x "$TEST_PROJECT/bin/uname"
   (
     cd "$TEST_PROJECT"
-    export PATH="$TEST_PROJECT/bin:$PATH" AGMSG_WINDOWS_ELEVATED="${AGMSG_WINDOWS_ELEVATED:-0}"
+    export PATH="$TEST_PROJECT/bin:$PATH" AGMSG_WINDOWS_ELEVATED="${AGMSG_WINDOWS_ELEVATED-0}"
     export HERDR_ENV="${HERDR_ENV-1}" HERDR_PANE_ID="${HERDR_PANE_ID-w2:pN}"
     export AGMSG_REAL_CODEX="$FAKE_CODEX" AGMSG_CODEX_MONITOR_CMD="$FAKE_MONITOR"
     bash "$TYPES/codex/codex-shim.sh" "$@"
@@ -686,21 +701,90 @@ windows_herdr_shim() {
   bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
   run windows_herdr_shim
   [ "$status" -eq 0 ]
-  [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon>' ]
+  [ "$(cat "$CALL_LOG")" = $'probe\nreal-codex <--no-daemon>' ]
 }
 
 @test "codex shim: Windows Herdr resumes a local TUI without the shared daemon" {
   bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
   run windows_herdr_shim resume --last
   [ "$status" -eq 0 ]
-  [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon> <resume> <--last>' ]
+  [ "$(cat "$CALL_LOG")" = $'probe\nreal-codex <--no-daemon> <resume> <--last>' ]
+}
+
+@test "codex shim: Windows Herdr shares a running daemon and forwards pane overrides" {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';"
+  export TEST_CODEX_DAEMON=running MSYS2_ARG_CONV_EXCL='--previous='
+  export HERDR_BIN_PATH='C:\Program Files\Herdr\herdr.exe' HERDR_TAB_ID=w2:tB
+  export HERDR_SOCKET_PATH='C:\Users\試験\herdr.sock' HERDR_WORKSPACE_ID=w2
+  local expected
+  expected="$(cat <<'EOF'
+probe
+conversion exclusions <--previous=;unix://;--config=shell_environment_policy.set.HERDR_>
+real-codex <--remote> <unix://> <--config=shell_environment_policy.set.HERDR_PANE_ID='w2:pN'> <--config=shell_environment_policy.set.HERDR_BIN_PATH='C:\Program Files\Herdr\herdr.exe'> <--config=shell_environment_policy.set.HERDR_ENV='1'> <--config=shell_environment_policy.set.HERDR_TAB_ID='w2:tB'> <--config=shell_environment_policy.set.HERDR_SOCKET_PATH='C:\Users\試験\herdr.sock'> <--config=shell_environment_policy.set.HERDR_WORKSPACE_ID='w2'>
+EOF
+)"
+  run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsgd handles Codex notices' <<< "$output"
+  [ "$(cat "$CALL_LOG")" = "$expected" ]
+  : > "$CALL_LOG"
+  run windows_herdr_shim resume --last -- 'a prompt with spaces'
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = "$expected <resume> <--last> <--> <a prompt with spaces>" ]
+}
+
+@test "codex shim: Windows Herdr falls back on invalid status or unsafe override values" {
+  bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
+  local state value
+  for state in invalid failed; do
+    : > "$CALL_LOG"
+    TEST_CODEX_DAEMON="$state" run windows_herdr_shim
+    [ "$status" -eq 0 ]
+    [ "$(cat "$CALL_LOG")" = $'probe\nreal-codex <--no-daemon>' ]
+  done
+  for value in "bad'path" 'bad"path' $'bad\npath'; do
+    : > "$CALL_LOG"
+    TEST_CODEX_DAEMON=running HERDR_BIN_PATH="$value" run windows_herdr_shim
+    [ "$status" -eq 0 ]
+    [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon>' ]
+    case "$output" in
+      *"$value"*) return 1 ;;
+    esac
+  done
+}
+
+@test "codex shim: Windows Herdr does not probe on elevated, old-remote or monitor launch" {
+  export TEST_CODEX_DAEMON=running
+  bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
+  AGMSG_WINDOWS_ELEVATED=1 run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon>' ]
+  : > "$CALL_LOG"
+  TEST_CODEX_HELP=no-remote run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon>' ]
+  : > "$CALL_LOG"
+  bash "$SCRIPTS/delivery.sh" set monitor codex "$TEST_PROJECT" >/dev/null
+  run windows_herdr_shim resume --last
+  [ "$status" -eq 0 ]
+  grep -q '^monitor real=' "$CALL_LOG"
+  refute grep -q '^probe$' "$CALL_LOG"
+}
+
+@test "codex shim: Windows Herdr uses the isolated fallback when token elevation is unknown" {
+  bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
+  TEST_CODEX_DAEMON=running AGMSG_WINDOWS_ELEVATED= SYSTEMROOT="$TEST_PROJECT/missing" run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex <--no-daemon>' ]
 }
 
 @test "codex shim: Windows Herdr local prompt and Codex subcommands remain distinct" {
   bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
   run windows_herdr_shim -C "$TEST_PROJECT" "hello there"
   [ "$status" -eq 0 ]
-  [ "$(cat "$CALL_LOG")" = "real-codex <--no-daemon> <-C> <$TEST_PROJECT> <hello there>" ]
+  [ "$(cat "$CALL_LOG")" = "$(printf 'probe\nreal-codex <--no-daemon> <-C> <%s> <hello there>' "$TEST_PROJECT")" ]
   : > "$CALL_LOG"
   run windows_herdr_shim future
   [ "$status" -eq 0 ]
@@ -729,6 +813,10 @@ windows_herdr_shim() {
 @test "codex shim: only a Windows Herdr pane gets the new plain launch behavior" {
   bash "$SCRIPTS/delivery.sh" set turn codex "$TEST_PROJECT" >/dev/null
   TEST_SHIM_PLATFORM=Linux run windows_herdr_shim
+  [ "$status" -eq 0 ]
+  [ "$(cat "$CALL_LOG")" = 'real-codex' ]
+  : > "$CALL_LOG"
+  TEST_SHIM_PLATFORM=Darwin run windows_herdr_shim
   [ "$status" -eq 0 ]
   [ "$(cat "$CALL_LOG")" = 'real-codex' ]
   : > "$CALL_LOG"
