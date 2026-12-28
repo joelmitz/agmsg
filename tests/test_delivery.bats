@@ -4916,6 +4916,9 @@ EOF
 # The direct (hook-started) bridge steps aside while agmsgd delivers Codex
 # notices; every other state keeps it.
 _codex_direct_bridge_run() {   # <desired|none> [delivery-choice mode]
+  # The Codex session hook below must never reach a real profile, whatever the caller's shell exports.
+  mkdir -p "$BATS_TEST_TMPDIR/codex-home"
+  export CODEX_HOME="$BATS_TEST_TMPDIR/codex-home"
   bash "$SCRIPTS/join.sh" team alice codex "$TEST_PROJECT" >/dev/null
   _seed_role_record team alice thread-gate "$TEST_PROJECT" codex
   mkdir -p "$TEST_SKILL_DIR/run"
@@ -4982,6 +4985,28 @@ SH
   grep -q 'start --only-if-op-gen' "$TEST_SKILL_DIR/daemon-argv"
   refute grep -q 'is not running' <<<"$GATE_OUT"
   refute grep -q 'NOT delivered' <<<"$GATE_OUT"
+}
+
+@test "session-start.sh under sync mode agmsgd brings agmsgd back although a -readonly open of install.db is refused (the killed-writer WAL case)" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  local stubbin="$TEST_SKILL_DIR/stubbin" real_sqlite3
+  mkdir -p "$stubbin"
+  real_sqlite3="$(command -v sqlite3)"
+  cat > "$stubbin/sqlite3" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "-readonly" ]; then
+    echo "Error: in prepare, attempt to write a readonly database (8)" >&2
+    exit 8
+  fi
+done
+exec "$real_sqlite3" "\$@"
+STUB
+  chmod +x "$stubbin/sqlite3"
+  PATH="$stubbin:$PATH" GATE_CONNECT=1 GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
+  local i=0
+  while [ "$i" -lt 50 ] && [ ! -s "$TEST_SKILL_DIR/daemon-argv" ]; do sleep 0.1; i=$((i + 1)); done
+  grep -q 'start --only-if-op-gen' "$TEST_SKILL_DIR/daemon-argv"
 }
 
 @test "session-start.sh under sync mode agmsgd with no connected team: agmsgd is not started and the sync line is not printed" {
