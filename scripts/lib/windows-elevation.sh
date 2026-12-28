@@ -11,7 +11,8 @@
 # turn the behaviour off if the probe is ever wrong). Anything that is not a
 # Windows-on-bash environment answers "not elevated" without running a probe.
 
-# Returns 0 when this shell is elevated on Windows, 1 otherwise.
+# Returns 0 when this shell is elevated, 1 when it is not, and 2 when
+# the Windows token could not be checked.
 agmsg_windows_shell_elevated() {
   case "${AGMSG_WINDOWS_ELEVATED:-}" in
     1) return 0 ;;
@@ -22,14 +23,19 @@ agmsg_windows_shell_elevated() {
   # "High", which is what an elevated token carries. The MSYS whoami does not
   # understand /groups, so the native one is addressed by path, and MSYS path
   # conversion is turned off so the "/groups" argument reaches it untouched.
-  local sysroot whoami_exe
+  local sysroot whoami_exe groups
   sysroot="${SYSTEMROOT:-${SystemRoot:-C:\\Windows}}"
   if command -v cygpath >/dev/null 2>&1; then
     sysroot="$(cygpath -u "$sysroot" 2>/dev/null || printf '%s' "$sysroot")"
   fi
   whoami_exe="$sysroot/System32/whoami.exe"
-  [ -x "$whoami_exe" ] || return 1
-  MSYS_NO_PATHCONV=1 "$whoami_exe" /groups 2>/dev/null | grep -q 'S-1-16-12288'
+  [ -x "$whoami_exe" ] || return 2
+  groups="$(MSYS_NO_PATHCONV=1 "$whoami_exe" /groups 2>/dev/null)" || return 2
+  case "$groups" in
+    *S-1-16-12288*) return 0 ;;
+    *S-1-16-4096*|*S-1-16-8192*|*S-1-16-8448*) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 
 agmsg_windows_bash() {
