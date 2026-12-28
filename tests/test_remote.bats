@@ -3007,7 +3007,7 @@ PY_BIND
         body:"handed ciphertext", created_at:"2026-01-02T00:00:00.000000Z",
         from_agent:"member-1", to_agent:"member-1"
       }
-    }' | node "$SCRIPTS/internal/sync-cipher.mjs" seal > "$envelope"
+    }' | node "$SCRIPTS/internal/sync-cipher-cli.mjs" seal > "$envelope"
   bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
 
   MOCK_PULL_AGE=1
@@ -3076,7 +3076,7 @@ PY_BIND
         body:"handed ciphertext", created_at:"2026-01-02T00:00:00.000000Z",
         from_agent:"member-1", to_agent:"member-1"
       }
-    }' | node "$SCRIPTS/internal/sync-cipher.mjs" seal > "$envelope"
+    }' | node "$SCRIPTS/internal/sync-cipher-cli.mjs" seal > "$envelope"
   bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
 
   MOCK_PULL_AGE=1
@@ -3192,7 +3192,7 @@ PY_BIND
         body:"handed ciphertext", created_at:"2026-01-02T00:00:00.000000Z",
         from_agent:"member-1", to_agent:"member-1"
       }
-    }' | node "$SCRIPTS/internal/sync-cipher.mjs" seal > "$envelope"
+    }' | node "$SCRIPTS/internal/sync-cipher-cli.mjs" seal > "$envelope"
   bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
 
   MOCK_PULL_AGE=1
@@ -3552,7 +3552,7 @@ STUB
         body:"authenticated ciphertext", created_at:"2026-01-02T00:00:00.000000Z",
         from_agent:"member-1", to_agent:"member-1"
       }
-    }' | node "$SCRIPTS/internal/sync-cipher.mjs" seal > "$envelope"
+    }' | node "$SCRIPTS/internal/sync-cipher-cli.mjs" seal > "$envelope"
   bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
 
   MOCK_PULL_AGE=1
@@ -3703,7 +3703,7 @@ PY
        team_id:$team_id, protocol_version:1,
        projection:{ body:"hm ciphertext", created_at:"2026-01-02T00:00:00.000000Z",
          from_agent:"member-1", to_agent:"member-1" } }' |
-    node "$SCRIPTS/internal/sync-cipher.mjs" seal > "$envelope"
+    node "$SCRIPTS/internal/sync-cipher-cli.mjs" seal > "$envelope"
   bash "$SCRIPTS/remote.sh" disconnect testteam >/dev/null 2>&1 || true
 
   MOCK_PULL_AGE=1
@@ -4649,12 +4649,12 @@ mode_file() { printf '%s' "$TEST_SKILL_DIR/run/remote-sync.$1.mode"; }
 @test "remote sync start under agmsgd mode says why agmsgd cannot run here" {
   mkdir -p "$TEST_SKILL_DIR/run"
   printf 'agmsgd\n' > "$TEST_SKILL_DIR/run/sync-mode"
-  AGMSG_TEST_DAEMON_OFFER='agmsgd=unavailable reason=agmsgd needs Node 22.13 or newer with node:sqlite, and none was found' \
-    run bash "$SCRIPTS/remote.sh" sync start testteam
+  run bash "$SCRIPTS/remote.sh" sync start testteam
   [ "$status" -ne 0 ]
-  grep -qF "agmsgd is not running, so agmsgd is not syncing team 'testteam'." <<<"$output"
+  # agmsgd is turned on but cannot start: the start is tried, and its own reason is shown.
+  grep -qF "agmsgd is turned on but is not running, and starting it failed:" <<<"$output"
   grep -qF "remote.sh sync mode standalone" <<<"$output"
-  grep -qF "  why: agmsgd needs Node 22.13 or newer with node:sqlite, and none was found" <<<"$output"
+  grep -qF "run/install.db does not exist" <<<"$output"
 }
 
 @test "remote sync start under agmsgd mode adds no reason when agmsgd could run" {

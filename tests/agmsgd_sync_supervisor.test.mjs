@@ -1,16 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync, utimesSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  BACKOFF_BASE_MS, BACKOFF_CAP_MS, FETCH_TICK_MS, defaultSignalGroup, fetchIntervalMs, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
+  BACKOFF_BASE_MS, BACKOFF_CAP_MS, FETCH_TICK_MS, defaultSignalGroup, fetchIntervalMs, classifyRefusal, createSyncSupervisor, isAgmsgCloudEndpoint, listConnectedTeams, readSyncMode,
   supervisorStatePath, supervisorHoldPath, supervisorRestartPath, supervisorServesTeam, UNIT_WAIT_MS,
 } from '../scripts/daemon/sync-supervisor.mjs';
 
-const SECRET_ENDPOINT = 'https://cloud.example/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
+const SECRET_ENDPOINT = 'https://sync.agmsg.cloud/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
+const SELF_HOSTED_ENDPOINT = 'https://sync.example.org/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
 
 function install(t, { teams = ['alpha'], mode = 'agmsgd' } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'agmsgd-sync-sup-'));
@@ -20,11 +22,11 @@ function install(t, { teams = ['alpha'], mode = 'agmsgd' } = {}) {
   if (mode) writeFileSync(path.join(root, 'run', 'sync-mode'), `${mode}\n`);
   return root;
 }
-function addTeam(root, team, { connected = true } = {}) {
+function addTeam(root, team, { connected = true, endpoint = SECRET_ENDPOINT } = {}) {
   mkdirSync(path.join(root, 'teams', team), { recursive: true });
   writeFileSync(path.join(root, 'teams', team, 'config.json'), JSON.stringify({
     name: team,
-    remote_binding: { endpoint: SECRET_ENDPOINT, connected_at: '2026-11-30T00:00:00Z', disconnected_at: connected ? null : '2026-11-30T01:00:00Z' },
+    remote_binding: { endpoint, connected_at: '2026-11-30T00:00:00Z', disconnected_at: connected ? null : '2026-11-30T01:00:00Z' },
   }));
 }
 
@@ -614,6 +616,61 @@ test('restart_served names the request an engine was started for', async (t) => 
   h.spawned[0].child.die(0);
   await h.supervisor.pollOnce();
   assert.equal(h.file().restart_served, statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs);
+});
+
+// A second agmsgd over the same install, as after a daemon restart.
+function secondSupervisor(h, spawned) {
+  const spawnProcess = (command, args, opts) => {
+    const child = new EventEmitter();
+    child.pid = 6000 + spawned.length;
+    child.kills = [];
+    child.kill = (signal) => { child.kills.push(signal); return true; };
+    spawned.push({ command, args, opts, child });
+    return child;
+  };
+  return createSyncSupervisor({
+    installRoot: h.root, now: () => h.clock.t, spawnProcess, log: () => {},
+    isAlive: () => false, cmdlineOf: () => '', signalGroup: () => {}, signalProcess: () => {}, processFactsOf: () => null,
+  });
+}
+
+test('a restart request an earlier agmsgd already served is not new to the next agmsgd: no respawn', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  writeFileSync(supervisorRestartPath(h.root, 'alpha'), 'now\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(0);
+  await h.supervisor.pollOnce();
+  const served = statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs;
+  assert.equal(h.file().restart_served, served);
+  const spawned = [];
+  const next = secondSupervisor(h, spawned);
+  await next.pollOnce();
+  h.advance(10_000);
+  await next.pollOnce();
+  assert.equal(spawned.length, 1, 'one engine for the new agmsgd');
+  assert.deepEqual(spawned[0].child.kills, [], 'the served request does not end the engine again');
+  assert.equal(h.file().restart_served, served, 'the engine is started for the request already served');
+  assert.equal(next.states()[0].failures, 0);
+});
+
+test('a restart request newer than the one an earlier agmsgd served is still served', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  writeFileSync(supervisorRestartPath(h.root, 'alpha'), 'now\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(0);
+  await h.supervisor.pollOnce();
+  const served = statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs;
+  const spawned = [];
+  const next = secondSupervisor(h, spawned);
+  await next.pollOnce();
+  assert.equal(spawned.length, 1);
+  const later = new Date(served + 60_000);
+  utimesSync(supervisorRestartPath(h.root, 'alpha'), later, later);
+  h.advance(10_000);
+  await next.pollOnce();
+  assert.deepEqual(spawned[0].child.kills, ['SIGTERM'], 'the newer request ends the engine so it can be started again');
 });
 
 test('a team whose mode record says fetch gets no engine, and one that switches to fetch has its engine ended', async (t) => {
@@ -1296,6 +1353,73 @@ test('Windows tasklist failures and inconclusive outputs preserve agmsgd locks',
   }
 });
 
+test('an engine that ends with a stated error: status shows that line; a line with a URL or a secret-shaped word is not copied', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  const log = path.join(h.root, 'run', 'remote-sync.alpha.log');
+  appendFileSync(log, 'connected team selected age-v1 but its authenticated sync configuration is missing\n');
+  h.spawned[0].child.die(1);
+  assert.match(h.state().reason, /exit 1\): connected team selected age-v1 but its authenticated sync configuration is missing; again in 5s/);
+  h.advance(10_000);
+  await h.supervisor.pollOnce();
+  appendFileSync(log, `could not reach ${SECRET_ENDPOINT}\n`);
+  h.spawned[1].child.die(1);
+  assert.doesNotMatch(h.state().reason, /could not reach|:\/\//);
+  assert.match(h.state().reason, /exit 1\); again in/);
+});
+
+function refuse(h, team, status, code = 'unauthenticated') {
+  writeFileSync(path.join(h.root, 'run', `remote-sync.${team}.refusal.json`), `${JSON.stringify({ type: 'sync_refusal', status, code, at: new Date(h.clock.t).toISOString() })}\n`);
+}
+
+test('a 401 or 410 from a self-hosted server is a refusal the engine waits on: it keeps running, nothing ends it, and status names the answer', async (t) => {
+  for (const status of [401, 410]) {
+    const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
+    addTeam(h.root, 'alpha', { endpoint: SELF_HOSTED_ENDPOINT });
+    await h.supervisor.pollOnce();
+    const child = h.spawned[0].child;
+    refuse(h, 'alpha', status);
+    h.advance(10 * 60_000);
+    await h.supervisor.pollOnce();
+    assert.equal(h.state().state, 'refused');
+    assert.match(h.state().reason, new RegExp(`the server answered ${status}`));
+    assert.deepEqual(child.kills, [], 'the engine is not ended');
+    assert.equal(h.spawned.length, 1);
+    for (let n = 0; n < 3; n += 1) { h.advance(24 * 60 * 60_000); await h.supervisor.pollOnce(); }
+    assert.equal(h.state().state, 'refused', 'it stays a refusal, never a removed device');
+  }
+});
+
+test('a 401 or 410 from agmsg cloud is a removed device: the engine is ended and not started again', async (t) => {
+  for (const status of [401, 410]) {
+    const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
+    await h.supervisor.pollOnce();
+    const child = h.spawned[0].child;
+    child.autoExit = true;
+    refuse(h, 'alpha', status);
+    h.advance(1000);
+    await h.supervisor.pollOnce();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.state().state, 'removed');
+    assert.match(h.state().reason, /removed by the server/);
+    assert.deepEqual(child.kills, ['SIGTERM']);
+    for (let n = 0; n < 3; n += 1) { h.advance(24 * 60 * 60_000); await h.supervisor.pollOnce(); }
+    assert.equal(h.spawned.length, 1);
+  }
+});
+
+test('a self-hosted server that answers device_replaced is still a removed device; a credential of the agmsg-cloud CLI makes a server agmsg cloud', async (t) => {
+  assert.equal(classifyRefusal({ status: 401, code: 'device_replaced' }, { cloud: false }).state, 'removed');
+  const home = mkdtempSync(path.join(tmpdir(), 'agmsgd-cloud-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(path.join(home, 'credentials.json'), `${JSON.stringify({ 'https://sync.example.org': { token: 'x' } })}\n`);
+  assert.equal(isAgmsgCloudEndpoint(SELF_HOSTED_ENDPOINT, { AGMSG_CLOUD_HOME: home }), true);
+  assert.equal(isAgmsgCloudEndpoint('https://other.example.org/t/x', { AGMSG_CLOUD_HOME: home }), false);
+  assert.equal(isAgmsgCloudEndpoint('https://other.agmsg.cloud/t/x', { AGMSG_CLOUD_HOME: path.join(home, 'none') }), true);
+  assert.equal(isAgmsgCloudEndpoint('https://notagmsg.cloud/t/x', { AGMSG_CLOUD_HOME: path.join(home, 'none') }), false);
+  assert.equal(isAgmsgCloudEndpoint('https://user@agmsg.cloud:8443/t/x', { AGMSG_CLOUD_HOME: path.join(home, 'none') }), true);
+});
+
 // A user unit for alpha under <root>/home/.config/systemd/user that runs `scripts` (this install's
 // when it is <root>/scripts), enabled by a default.target.wants link (a plain copy is enough here).
 // Sets env.HOME, which the supervisor reads on every check.
@@ -1546,7 +1670,13 @@ test('on Windows the engine is started as node itself, with what remote-sync.sh 
   assert.equal(opts.env.AGMSG_SYNC_TRUST_DIR, path.join(h.root, 'run', 'remote-trust'));
   assert.equal(opts.env.AGMSG_SYNC_DRIVER, path.join(h.root, 'scripts', 'internal', 'storage-sync-driver.sh'));
   assert.equal(opts.env.AGMSG_SYNC_NODE_BIN, process.execPath);
-  assert.equal(opts.env.AGMSG_SYNC_CIPHER_HELPER, path.join(h.root, 'scripts', 'internal', 'sync-cipher.mjs'));
+  assert.equal(opts.env.AGMSG_SYNC_CIPHER_HELPER, path.join(h.root, 'scripts', 'internal', 'sync-cipher-cli.mjs'));
+  // The helper path names a file with an entry point: given a request it
+  // cannot parse it fails loudly, where a library file ends with exit 0 and no
+  // output and every push cycle would then seal nothing.
+  const helper = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'scripts', 'internal', 'sync-cipher-cli.mjs'), 'seal'], { input: 'not json', encoding: 'utf8', timeout: 20000 });
+  assert.equal(path.basename(opts.env.AGMSG_SYNC_CIPHER_HELPER), 'sync-cipher-cli.mjs');
+  assert.equal(helper.status, 1, helper.stderr);
   assert.equal(opts.env.NODE_EXTRA_CA_CERTS, 'C:\\ca.pem');
   assert.equal(opts.env.AGMSG_SYNC_SUPERVISED, 'agmsgd');
   // AGMSG_NODE chooses the node, as remote-sync.sh's agmsg_resolve_node does.

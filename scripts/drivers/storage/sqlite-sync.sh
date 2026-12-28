@@ -302,7 +302,7 @@ _sqlite_sync_roster_kinds() {
   esac
   local node_bin kinds_script
   node_bin="${AGMSG_SYNC_NODE_BIN:-${AGMSG_NODE:-node}}"
-  kinds_script="${SKILL_DIR:-}/scripts/internal/wire-kinds.mjs"
+  kinds_script="${SKILL_DIR:-}/scripts/internal/wire-kinds-cli.mjs"
   if command -v "$node_bin" >/dev/null 2>&1 && [ -f "$kinds_script" ] &&
      _AGMSG_ROSTER_KINDS="$("$node_bin" "$kinds_script" roster-kinds 2>/dev/null)" &&
      [ -n "$_AGMSG_ROSTER_KINDS" ]; then
@@ -831,7 +831,7 @@ storage_sync_resync() {
   _sqlite_sync_valid_binding "$server" "$remote" "$protocol" || { _sqlite_sync_why; return 13; }
   local line expected floor current reason generation db tl gap_start node_bin strict_parser
   node_bin="${AGMSG_SYNC_NODE_BIN:-${AGMSG_NODE:-node}}"
-  strict_parser="$SKILL_DIR/scripts/internal/strict-jsonl.mjs"
+  strict_parser="$SKILL_DIR/scripts/internal/strict-jsonl-cli.mjs"
   command -v "$node_bin" >/dev/null 2>&1 && [ -f "$strict_parser" ] || return 10
   # AFTER the node/parser check, unlike the other entries in this file.
   # `storage_sync_resync` answers 10 for "no node, no strict parser" and 13 for
@@ -1314,7 +1314,7 @@ EOF
   local pos local_id wire idx status blob q cipher_lit chunk_sql="" chunk_count=0
   local cipher_helper node_bin pending=0 prepared=0 sealed=0
   local -a seal_pos seal_local seal_wire
-  cipher_helper="${AGMSG_SYNC_CIPHER_HELPER:-$SKILL_DIR/scripts/internal/sync-cipher.mjs}"
+  cipher_helper="${AGMSG_SYNC_CIPHER_HELPER:-$SKILL_DIR/scripts/internal/sync-cipher-cli.mjs}"
   node_bin="${AGMSG_SYNC_NODE_BIN:-${AGMSG_NODE:-node}}"
   [ -f "$cipher_helper" ] || { _sqlite_sync_why; return 13; }
   # 'reserved' carries the LEFT JOIN's existing wire_id so the immutability
@@ -2433,18 +2433,13 @@ storage_sync_prepare_read_state() {
     _sqlite_sync_read_state_output "$team" "$server" "$remote" "$protocol" "$generation" "$tl"
     return $?
   fi
-  [ "$(printf '%s\n' "$context" | _sqlite_sync_jq -r '
-    select(.type=="sync_read_context" and (.min_available_seq|type)=="string" and
-      (.current_seq|type)=="string" and (.members|type)=="array" and
-      (.local_agents|type)=="array" and (.local_agents|length)<=1000 and
-      ((.local_agents|unique|length)==(.local_agents|length)) and all(.local_agents[];
-        (type=="string") and length>0) and
-      (.members|length)<=1000 and all(.members[];
-        ((.member_id|type)=="string") and ((.name|type)=="string") and (.name|length)>0)) | "ok"' \
-      2>/dev/null)" = ok ] || { _sqlite_sync_why; return 13; }
-  # ...and the roster list on its own line, so a refusal here is told apart
-  # from the eight context checks above by the line number _sqlite_sync_why
-  # prints (#911) -- and says what it is in words as well. The bound is the
+  # One jq call checks the context and prints the fields the rest of this step needs, one per line
+  # (it used to be six calls, every changed cycle). Line 1 is "ok", "bad" (the shape) or
+  # "badroster" (the roster list); then min_available_seq and current_seq as JSON strings, the
+  # roster VALUES list, each roster sequence, and "end". Anything else -- a second JSON value in the
+  # context, a jq error, a field that is not a plain string -- is refused as the shape was.
+  # The roster list is checked after the shape, and a refusal of it is told
+  # apart from the eight context checks by its own message (#968, #911). The bound is the
   # size the contract test actually passes through this path (10,000): the
   # list is one entry per roster mutation the team ever applied, so a team
   # past it has had ten thousand joins, leaves or renames, which is a signal
@@ -2471,15 +2466,41 @@ storage_sync_prepare_read_state() {
   # \A and \z when they sit in a quoted string inside $( ), and the check
   # then fails closed for every list (macOS CI, and the same 3.2 divergence
   # #928 met with a quote). The same reason _SQLITE_SYNC_WIRE_RE is a variable.
-  local roster_seqs_jq
-  roster_seqs_jq='select((.roster_seqs|type)=="null" or ((.roster_seqs|type)=="array" and
+  local ctx_jq ctx_out ctx_rest roster_values roster_seq roster_list=""
+  ctx_jq='if (type=="object" and .type=="sync_read_context" and (.min_available_seq|type)=="string" and
+      (.current_seq|type)=="string" and (.members|type)=="array" and
+      (.local_agents|type)=="array" and (.local_agents|length)<=1000 and
+      ((.local_agents|unique|length)==(.local_agents|length)) and all(.local_agents[];
+        (type=="string") and length>0) and
+      (.members|length)<=1000 and all(.members[];
+        ((.member_id|type)=="string") and ((.name|type)=="string") and (.name|length)>0)) then
+    if ((.roster_seqs|type)=="null" or ((.roster_seqs|type)=="array" and
       (.roster_seqs|length)<=10000 and all(.roster_seqs[];
-        (type=="string") and test("\\A(0|[1-9][0-9]{0,18})\\z")))) | "ok"'
-  [ "$(printf '%s\n' "$context" | _sqlite_sync_jq -r "$roster_seqs_jq" 2>/dev/null)" = ok ] || {
-    echo "agmsg: sqlite-sync: roster_seqs is not a list of at most 10000 canonical sequences (#968)" >&2
-    _sqlite_sync_why; return 13
-  }
-  local roster_seq
+        (type=="string") and test("\\A(0|[1-9][0-9]{0,18})\\z")))) then
+      "ok", (.min_available_seq|sub("\\n+\\z";"")|@json), (.current_seq|sub("\\n+\\z";"")|@json),
+      ([.roster_seqs // [] | .[] | "(" + . + ")"] | join(",")),
+      (.roster_seqs // [] | .[]), "end"
+    else "badroster" end
+  else "bad" end'
+  ctx_out=$(printf '%s\n' "$context" | _sqlite_sync_jq -r "$ctx_jq" 2>/dev/null) || ctx_out=bad
+  case "$ctx_out" in
+    ok$'\n'*) ;;
+    badroster)
+      echo "agmsg: sqlite-sync: roster_seqs is not a list of at most 10000 canonical sequences (#968)" >&2
+      _sqlite_sync_why; return 13 ;;
+    *) _sqlite_sync_why; return 13 ;;
+  esac
+  ctx_rest="${ctx_out#ok$'\n'}"
+  floor="${ctx_rest%%$'\n'*}"; ctx_rest="${ctx_rest#*$'\n'}"
+  current="${ctx_rest%%$'\n'*}"; ctx_rest="${ctx_rest#*$'\n'}"
+  roster_values="${ctx_rest%%$'\n'*}"; ctx_rest="${ctx_rest#*$'\n'}"
+  # The list ends at the first "end" line, and nothing may follow it.
+  case "$ctx_rest" in
+    end) ;;
+    *$'\n'end) roster_list="${ctx_rest%$'\n'end}" ;;
+    *) _sqlite_sync_why; return 13 ;;
+  esac
+  case "$roster_list" in *end*) _sqlite_sync_why; return 13 ;; esac
   while IFS= read -r roster_seq; do
     [ -n "$roster_seq" ] || continue
     _sqlite_sync_sequence "$roster_seq" || {
@@ -2487,11 +2508,14 @@ storage_sync_prepare_read_state() {
       _sqlite_sync_why; return 13
     }
   done <<EOF
-$(printf '%s\n' "$context" | _sqlite_sync_jq -r '.roster_seqs // [] | .[]')
+$roster_list
 EOF
-  floor=$(printf '%s\n' "$context" | _sqlite_sync_jq -r '.min_available_seq')
-  current=$(printf '%s\n' "$context" | _sqlite_sync_jq -r '.current_seq')
-  case "$floor:$current" in *[!0-9:]*) _sqlite_sync_why; return 13 ;; esac
+  # The two sequences came as JSON strings, trailing newlines dropped as the command substitution
+  # that read them one call each used to drop them: only plain digits are left once the quotes are
+  # taken off.
+  floor="${floor#\"}"; floor="${floor%\"}"
+  current="${current#\"}"; current="${current%\"}"
+  case "$floor:$current" in *[!0-9:]*|:*|*:) _sqlite_sync_why; return 13 ;; esac
   _sqlite_sync_decimal_le "$floor" "$current" &&
     _sqlite_sync_decimal_le "$current" 9223372036854775807 || { _sqlite_sync_why; return 13; }
   # One jq call builds the whole VALUES list (it used to start two jq and a grep per member, every
@@ -2525,9 +2549,7 @@ EOF
   # emitted as integers here without further quoting. Absent list => empty
   # table => today's behavior (a frontier that cannot advance), never a
   # frontier advanced on evidence that was not supplied.
-  local insert_roster_seqs="" roster_values
-  roster_values=$(printf '%s\n' "$context" |
-    _sqlite_sync_jq -r '[.roster_seqs // [] | .[] | "(" + . + ")"] | join(",")')
+  local insert_roster_seqs=""
   if [ -n "$roster_values" ]; then
     insert_roster_seqs="INSERT OR IGNORE INTO roster_read_seqs VALUES $roster_values;"
   fi
@@ -2558,19 +2580,23 @@ EOF
   local ctx_lit="$_SQLITE_SYNC_LIT"
   _sqlite_sync_lit_into "$roster_values"
   local roster_lit="$_SQLITE_SYNC_LIT"
-  skip=$(_sqlite_data_stdin "$team" "SELECT 1 FROM sync_read_mark m
+  # Whether the stored answer still holds, and how many cycles in a row were skipped, in one
+  # sqlite3 call (two before): "<1 or 0>|<skips>".
+  local skips read_begin read_mid
+  skip=$(_sqlite_data_stdin "$team" "SELECT EXISTS(SELECT 1 FROM sync_read_mark m
     WHERE m.local_team='$tl' AND m.server_instance_id='$server' AND m.remote_team_id='$remote'
       AND m.protocol_version=$protocol AND m.driver_generation='$generation' AND m.algo='$algo'
       AND m.ctx='$ctx_lit'
-      AND m.n=COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0);") ||
+      AND m.n=COALESCE((SELECT d.n FROM sync_read_dirty d WHERE d.local_team='$tl'),0))
+    || '|' || COALESCE((SELECT skips FROM sync_read_dirty WHERE local_team='$tl'),0);") ||
     { _sqlite_sync_why; return 13; }
+  skips="${skip#*|}"; skip="${skip%%|*}"
+  case "$skip" in 0|1) ;; *) _sqlite_sync_why; return 13 ;; esac
   if [ "$skip" != 1 ]; then
     errf=$(mktemp "${TMPDIR:-/tmp}/agmsg-read-prepare-err.XXXXXX") || { _sqlite_sync_why; return 13; }
     # A cycle that was skipped three times running is worked out once under the writer lock, like
     # the step always did: a store whose changes never stop must still get an answer. The count is
     # reset by any cycle that writes.
-    local skips read_begin read_mid
-    skips=$(_sqlite_data_stdin "$team" "SELECT COALESCE((SELECT skips FROM sync_read_dirty WHERE local_team='$tl'),0);" 2>/dev/null) || skips=0
     case "$skips" in ''|*[!0-9]*) skips=0 ;; esac
     [ "$skips" -lt 3 ] || mode=locked
     while :; do
@@ -2791,13 +2817,16 @@ ${AGMSG_TEST_READ_PREPARE_BETWEEN:-}
     -- A pinned member is left out of the lowest base, but its own reads above ITS base are still told
     -- to the server: they come from that agent's read events (an index lookup per read), not from
     -- a walk of the messages above its base. A member that never reads has none.
+    -- CROSS JOIN fixes that order (pin, its reads, the read message, its mapping). Left to the
+    -- planner, it can walk every mapped message of the team and, for each, every read of the
+    -- team: about eleven minutes for 48,500 messages and their reads.
     INSERT INTO calc_aliases
       SELECT m.local_team,m.server_instance_id,m.remote_team_id,m.protocol_version,
              m.driver_generation,po.agent,m.local_id,m.wire_id,m.server_seq
         FROM pin_ok po
-        JOIN events r ON r.type='message_read' AND r.team='$tl' AND r.agent=po.agent
-        JOIN events e ON e.id=r.msg_id AND e.team=r.team AND e.to_agent=po.agent
-        JOIN sync_messages m ON m.local_team='$tl' AND m.server_instance_id='$server'
+        CROSS JOIN events r ON r.type='message_read' AND r.team='$tl' AND r.agent=po.agent
+        CROSS JOIN events e ON e.id=r.msg_id AND e.team=r.team AND e.to_agent=po.agent
+        CROSS JOIN sync_messages m ON m.local_team='$tl' AND m.server_instance_id='$server'
          AND m.remote_team_id='$remote' AND m.protocol_version=$protocol
          AND m.driver_generation='$generation' AND m.local_position=e.seq
        WHERE m.server_seq IS NOT NULL AND CAST(m.server_seq AS INTEGER)>po.base

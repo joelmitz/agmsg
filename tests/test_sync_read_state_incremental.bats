@@ -577,6 +577,38 @@ SELECT count(*) FROM read_held;
   [ "$(cat "$held")" -le 3 ]
 }
 
+# A pinned member's reads are found from that member's read events. When the planner was free to
+# choose, it walked every mapped message of the team and, for each, every read of the team: on a
+# store of 48,500 messages a changed cycle took about eleven minutes, and nothing was pushed while it
+# ran. The plan is asserted, not the time, so the test fails on that query at any store size.
+@test "read state: a pinned member's reads are looked up by that member, not by every read of the team against every message" {
+  local seq page="" db sql="$BATS_TEST_TMPDIR/prepare.sql" plan="$BATS_TEST_TMPDIR/plan.out"
+  for seq in $(seq 1 40); do
+    # carol never reads, so her first message pins her; alice reads everything she is sent
+    case $((seq % 2)) in 0) page="$page$(_rec "$seq" carol importable)"$'\n' ;; *) page="$page$(_rec "$seq" alice importable)"$'\n' ;; esac
+  done
+  page="$page"$(printf '{"type":"sync_pull_cursor","next_after":"40"}')
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db=$(agmsg_db_path demo)
+  _read_first alice 100 2>/dev/null || true
+  _context 40 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ -n "$(_pins)" ]
+  { _rec 41 alice importable; printf '{"type":"sync_pull_cursor","next_after":"41"}\n'; } | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # the changed cycle's transaction, kept as it was sent, then planned again on the same store and rolled back
+  _sqlite_exec_stdin() { printf '%s\n' "$2" > "$sql"; agmsg_sqlite_warm; printf '%s\n' "$2" | agmsg_sqlite -bail -batch "$1"; }
+  _context 41 "" | AGMSG_TEST_READ_PREPARE_DURING="-- plan ends here" \
+    storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  grep -q 'FROM pin_ok po' "$sql"
+  # everything up to the pinned members' reads (the statement just before the test hook), then rolled back
+  { printf '.eqp on\n'; sed '/^-- plan ends here$/q' "$sql"; printf 'ROLLBACK;\n'; } | sqlite3 "$db" > "$plan" 2>&1 || { cat "$plan" >&2; return 1; }
+  grep -q 'events_read (type=? AND team=? AND agent=?' "$plan"
+  # no lookup of the team's reads by type and team alone (the walk of every read)
+  if grep -q 'events_read (type=? AND team=?)' "$plan"; then
+    grep -n 'events_read' "$plan" >&2
+    return 1
+  fi
+}
+
 # --- a store left by the build that only had the idle skip, and pins with nothing of the member's own ---
 
 @test "read state: a store whose mark table was made without the roster column is upgraded by one full cycle" {
@@ -613,6 +645,54 @@ SELECT count(*) FROM read_held;
   PATH="$shim:$PATH" _sqlite_sync_read_dirty_schema "$db"
   [ "$(grep -c '^sqlite3$' "$log")" = 1 ]
   [ "$(grep -c '^tr$' "$log")" = 0 ]
+}
+
+# A counting stand-in for each named command, first on PATH; one line per start in <log>.
+_count_shims() {   # <dir> <log> <command>...
+  local dir="$1" log="$2" c; shift 2
+  mkdir -p "$dir"; : > "$log"
+  for c in "$@"; do
+    printf '#!/bin/sh\necho %s >> "%s"\nexec "%s" "$@"\n' "$c" "$log" "$(command -v "$c")" > "$dir/$c"
+    chmod +x "$dir/$c"
+  done
+}
+
+@test "read state: a changed cycle checks and reads its context in one jq start (four jq in all, nine before)" {
+  { _rec 1 bob importable; _rec 2 carol importable
+    printf '{"type":"sync_pull_cursor","next_after":"2"}\n'; } | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  _context 2 "" | storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  local ctx shim="$BATS_TEST_TMPDIR/count-shim" log="$BATS_TEST_TMPDIR/count.log" runs
+  ctx=$(_context 2 "1" rename-bob)
+  runs=$(_prepared_runs)
+  _count_shims "$shim" "$log" jq sqlite3
+  printf '%s\n' "$ctx" | PATH="$shim:$PATH" storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # it worked the answer out again (a changed cycle), not the stored-answer shortcut
+  [ "$(_prepared_runs)" != "$runs" ]
+  # the context check with its fields, the members list, the local agents and the output step:
+  # four jq starts (nine when each field had its own call)
+  [ "$(grep -c '^jq$' "$log")" -le 4 ]
+}
+
+@test "read state: a context that is two JSON values, or whose sequence is not plain digits, is refused as before" {
+  local one two
+  one=$(_context 2 "")
+  two=$(printf '%s\n%s\n' "$one" "$one")
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$two"
+  [ "$status" -eq 13 ]
+  # a trailing newline after the digits was dropped when each field had its own call; still so
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.current_seq="2\n"')"
+  [ "$status" -eq 0 ]
+  # a newline inside is refused, as before
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.current_seq="2\n3"')"
+  [ "$status" -eq 13 ]
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.min_available_seq="\"0"')"
+  [ "$status" -eq 13 ]
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.roster_seqs=["end"]')"
+  [ "$status" -eq 13 ]
+  printf '%s\n' "$output" | grep -q "roster_seqs is not a list"
+  run storage_sync_prepare_read_state demo "$SERVER_ID" "$TEAM_ID" 1 <<<"$(printf '%s\n' "$one" | jq -c '.roster_seqs=["01"]')"
+  [ "$status" -eq 13 ]
+  printf '%s\n' "$output" | grep -q "roster_seqs is not a list"
 }
 
 # The members table of the build before it had remote_agent, name_mismatch and blocked_reason.

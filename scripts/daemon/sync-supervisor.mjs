@@ -22,10 +22,13 @@
 //                            team config changes, else asked again every
 //                            UNLOCK_RETRY_MS
 //   fenced_awaiting_bundle   another machine rotated the key and this one waits for it
-//   removed                  the server removed this device (401/410). The engine
-//                            is ended and NOT started again (decision 2026-11-30: a
-//                            device the server removed stops for good); status says
-//                            so, with the command that connects it again
+//   removed                  the server removed this device: a 401 or 410 from agmsg cloud,
+//                            or a signed-in-again-elsewhere answer from any server. The
+//                            engine is ended and NOT started again (decision 2026-11-30:
+//                            a device the server removed stops for good); status says
+//                            so, with the command that connects it again. A 401 or 410
+//                            from a self-hosted server is `refused` instead: the engine
+//                            keeps running and status names the answer
 //   over_limit               the server answered with a limit (402/413), or rate limited this
 //                            machine (429: the engine waits the server's Retry-After and
 //                            asks again on its own; the reason carries the time)
@@ -301,8 +304,32 @@ export function safeInstant(value) {
   return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(value) ? value : "";
 }
 
-// A refusal the engine is waiting on, named.
-export function classifyRefusal(refusal) {
+// Whether a team's server is agmsg cloud: the same rule as _remote_is_agmsg_cloud in remote.sh,
+// by the server's own host names (agmsg.cloud and its subdomains), or because agmsg cloud's CLI on
+// this computer holds a credential for that server. The origin is cut from the endpoint the same
+// way (scheme, then the text up to a path, query or fragment, without userinfo).
+export function isAgmsgCloudEndpoint(endpoint, env = process.env) {
+  if (typeof endpoint !== "string") return false;
+  const scheme = endpoint.split("://")[0];
+  let rest = endpoint.includes("://") ? endpoint.slice(endpoint.indexOf("://") + 3) : endpoint;
+  rest = rest.split(/[/?#]/u)[0];
+  rest = rest.slice(rest.lastIndexOf("@") + 1);
+  const origin = `${scheme}://${rest}`;
+  const host = rest.split(":")[0];
+  if (host === "agmsg.cloud" || host.endsWith(".agmsg.cloud")) return true;
+  const home = env.AGMSG_CLOUD_HOME || (env.HOME ? join(env.HOME, ".agmsg-cloud") : "");
+  if (!home || rest.length === 0) return false;
+  try {
+    const text = readFileSync(join(home, "credentials.json"), "utf8");
+    return text.includes(`"${origin}"`) || text.includes(`"${origin}/`);
+  } catch { return false; }
+}
+
+// A refusal the engine is waiting on, named. `cloud` says whether the team's server is agmsg
+// cloud: only there a 401 or 410 means the device was removed (it stops for good). On a
+// self-hosted server it is a refusal like any other: the engine keeps running and status says
+// what the server answered.
+export function classifyRefusal(refusal, { cloud = true } = {}) {
   if (!refusal) return null;
   const status = safeStatus(refusal.status);
   const code = safeCode(refusal.code);
@@ -312,7 +339,7 @@ export function classifyRefusal(refusal) {
     return { state: "removed", reason: "this machine was signed in again elsewhere or reinstalled; this copy no longer syncs",
       recovery: "If this copy should be the machine, run remote.sh reapprove <team>" };
   }
-  if (status === 401 || status === 410) return { state: "removed", reason: `the server answered ${said}: this device is no longer accepted` };
+  if (cloud && (status === 401 || status === 410)) return { state: "removed", reason: `the server answered ${said}: this device is no longer accepted` };
   if (status === 429) {
     // The engine keeps running and asks again at the time it recorded; nothing is dropped.
     const at = safeInstant(refusal.retry_at);
@@ -350,6 +377,19 @@ function defaultBreakStaleLock(lockLibPath, lockDir, { env = process.env } = {})
   });
 }
 
+// The last line an engine said on its own, for a status that would otherwise only read "the engine
+// ended". Only plain, short text is taken: a line with a URL, a secret-shaped word or a control
+// character is shown as nothing, never copied (the log may hold what a server said).
+export function lastEngineSaying(logPath) {
+  let text = "";
+  try { text = readFileSync(logPath, "utf8").slice(-4096); } catch { return ""; }
+  const lines = text.split(/\r?\n/u).map((l) => l.trim()).filter((l) => l && !l.startsWith("{"));
+  const line = lines.at(-1) ?? "";
+  if (line.length === 0 || line.length > 200) return "";
+  if (/[\u0000-\u001f\u007f]|:\/\/|agsy|secret|token|bearer|authorization/iu.test(line)) return "";
+  return line;
+}
+
 export function createSyncSupervisor({
   installRoot,
   now = Date.now,
@@ -382,13 +422,20 @@ export function createSyncSupervisor({
   const iso = ms => new Date(ms).toISOString();
   const pidfileOf = team => join(runDir, `remote-sync.${team}.pid`);
   const logfileOf = team => join(runDir, `remote-sync.${team}.log`);
+  // Whether the team's server is agmsg cloud, read from its config when a refusal is named (a
+  // refusal is rare; this is one file read then, never per tick).
+  const cloudTeam = team => isAgmsgCloudEndpoint(readJson(join(root, "teams", team, "config.json"))?.remote_binding?.endpoint, env);
 
   function record(team) {
     let entry = teams.get(team);
     if (!entry) {
       entry = { team, state: "starting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
-        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, configMtime: null, stopRequested: false, removed: null,
-        lockBusySince: null, lastStaleCheckAt: null, staleLockCheck: null };
+        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, configMtime: null, stopRequested: false, removed: null, lockBusySince: null, lastStaleCheckAt: null, staleLockCheck: null };
+      // A restart request an earlier agmsgd already served is not new to this one: without
+      // this, every daemon start would see the request file's time as unseen and reset the
+      // team's failure count (skipping the backoff once).
+      const earlier = readJson(supervisorStatePath(installRoot, team));
+      if (typeof earlier?.restart_served === "number") entry.restartSeen = earlier.restart_served;
       teams.set(team, entry);
     }
     return entry;
@@ -428,7 +475,8 @@ export function createSyncSupervisor({
   // value the daemon's own environment already has is left alone.
   function recordedCa(team) {
     const value = readJson(join(runDir, `remote-sync.${team}.ca.json`));
-    const plain = text => typeof text === "string" && text.startsWith("/") && !/[\u0000-\u001f"\\]/u.test(text) ? text : null;
+    // A native absolute path: /x, C:\x, C:/x or \\host\share. Quotes and backslashes are fine (the record is JSON).
+    const plain = text => typeof text === "string" && /^(\/|[A-Za-z]:[\\/]|\\\\)/u.test(text) && !/[\u0000-\u001f]/u.test(text) ? text : null;
     const out = { curl: plain(value?.curl_ca_bundle), node: plain(value?.node_extra_ca_certs) };
     // A record that exists but cannot be used is said, once per change, never ignored.
     const bad = existsSync(join(runDir, `remote-sync.${team}.ca.json`)) &&
@@ -453,7 +501,7 @@ export function createSyncSupervisor({
     out.AGMSG_SYNC_TRUST_DIR = env.AGMSG_SYNC_TRUST_DIR || join(env.AGMSG_SYNC_CONNECTION_DIR || installRoot, "run", "remote-trust");
     out.AGMSG_SYNC_DRIVER = join(scriptsDir, "internal", "storage-sync-driver.sh");
     out.AGMSG_SYNC_NODE_BIN = nodeBin;
-    out.AGMSG_SYNC_CIPHER_HELPER = join(scriptsDir, "internal", "sync-cipher.mjs");
+    out.AGMSG_SYNC_CIPHER_HELPER = join(scriptsDir, "internal", "sync-cipher-cli.mjs");
     if (out.NODE_EXTRA_CA_CERTS === undefined && out.CURL_CA_BUNDLE) out.NODE_EXTRA_CA_CERTS = out.CURL_CA_BUNDLE;
     return { command: nodeBin, args: [script, "run", "--team", team, ...extraArgs], env: out };
   }
@@ -797,7 +845,8 @@ export function createSyncSupervisor({
     entry.failures += 1;
     const delay = backoff(entry.failures);
     entry.nextRetryAt = now() + delay;
-    setState(entry, "backoff", `the engine ended (${signal ? `signal ${signal}` : `exit ${code}`}); again in ${Math.round(delay / 1000)}s`);
+    const said = lastEngineSaying(logfileOf(entry.team));
+    setState(entry, "backoff", `the engine ended (${signal ? `signal ${signal}` : `exit ${code}`})${said ? `: ${said}` : ""}; again in ${Math.round(delay / 1000)}s`);
   }
 
   // The engine this agmsgd started for the team when it is not the child itself: on Windows the
@@ -1033,7 +1082,7 @@ export function createSyncSupervisor({
       // Only an answer given to THIS engine counts: a record left by an earlier run
       // (a 401 from before a reconnect) is not about this connection.
       const mine = facts.refusal && Date.parse(facts.refusal.at) >= (entry.startedAt ?? 0) ? facts.refusal : null;
-      const named = classifyRefusal(mine);
+      const named = mine ? classifyRefusal(mine, { cloud: cloudTeam(team) }) : null;
       if (named?.state === "removed") {
         // Decision (2026-11-30): a device the server removed stops for good. The
         // engine is ended and no timer starts it again; reconnecting clears this.
@@ -1155,7 +1204,7 @@ export function createSyncSupervisor({
       return;
     }
     const facts = engineFacts(runDir, entry.team);
-    const named = classifyRefusal(facts.refusal);
+    const named = facts.refusal ? classifyRefusal(facts.refusal, { cloud: cloudTeam(entry.team) }) : null;
     if (named?.state === "removed") {
       entry.removed = { marks: rejoinMarks(root, entry.team) };
       setState(entry, "removed", `removed by the server: ${named.reason}. ${(named.recovery ?? `Run remote.sh connect or pull to connect this machine again`).replace("<team>", entry.team)}`);
