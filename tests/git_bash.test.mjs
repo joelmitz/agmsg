@@ -26,3 +26,17 @@ test("Unix keeps the existing command lookup", () => {
     assert.equal(resolveBash({ platform, exists: () => { throw new Error("unexpected probe"); } }), "bash");
   }
 });
+
+test("Windows prefers GIT_BASH, then AGMSG_BASH", () => {
+  const first = "D:\\tools\\bin\\bash.exe";
+  const second = "E:\\tools\\bin\\bash.exe";
+  const env = { GIT_BASH: "/d/tools/bin/bash.exe", AGMSG_BASH: second };
+  assert.equal(resolveBash({ platform: "win32", env, exists: name => [first, second].includes(name) }), first);
+  assert.equal(resolveBash({ platform: "win32", env, exists: name => name === second }), second);
+});
+
+test("Windows falls back to the first usable absolute PATH Bash", () => {
+  const path = "C:\\Windows\\System32;C:\\Users\\demo\\AppData\\Local\\Microsoft\\WindowsApps;D:\\msys64\\usr\\bin;E:\\portable\\bin";
+  const files = new Set(path.split(";").map(dir => dir + "\\bash.exe"));
+  assert.equal(resolveBash({ platform: "win32", env: { Path: path }, exists: name => files.has(name) }), "D:\\msys64\\usr\\bin\\bash.exe");
+});
