@@ -60,7 +60,7 @@ reference_lit() { printf '%s' "$1" | sed "s/'/''/g"; }
 }
 
 CONVERTED=(
-  "check-inbox.sh 1" "inbox.sh 1" "send.sh 2" "watch.sh 1"
+  "check-inbox.sh 1" "history.sh 3" "inbox.sh 1" "send.sh 2" "watch.sh 1"
   "lib/sqlpath.sh 1" "drivers/storage/sqlite.sh 1"
 )
 
@@ -86,7 +86,7 @@ CONVERTED=(
     }
     total=$((total + subs))
   done
-  [ "$total" -eq 7 ] || { echo "expected 7 sites, counted $total" >&2; false; }
+  [ "$total" -eq 10 ] || { echo "expected 10 sites, counted $total" >&2; false; }
 }
 
 # The form that broke #897 on macOS: a backslashed quote as the REPLACEMENT.
@@ -141,7 +141,7 @@ CONVERTED=(
 
 @test "local quoting: the forking form is gone from the converted files (#897)" {
   local f
-  for f in check-inbox.sh inbox.sh send.sh watch.sh \
+  for f in check-inbox.sh history.sh inbox.sh send.sh watch.sh \
            lib/sqlpath.sh drivers/storage/sqlite.sh; do
     refute grep -q "sed \"s/'/''/g\"" "$BATS_TEST_DIRNAME/../scripts/$f"
   done

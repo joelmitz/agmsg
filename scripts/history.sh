@@ -94,13 +94,11 @@ if [ -z "$HIST_JSONL" ]; then
 fi
 
 # Parse to "from \x1f to \x1f body \x1f at \x1f id" rows (no jq; cf. lib/hooks-json.sh).
-# Escape the SQL literal incrementally in the byte locale, without Bash's
-# multibyte substitution on a potentially very large history window.
-_history_sql_array() {
-  printf '['
-  LC_ALL=C sed "s/'/''/g" | LC_ALL=C paste -sd, - | LC_ALL=C tr -d '\n' || return
-  printf ']'
-}
+# The quote is held in a variable, never written as \' in the pattern: bash 3.2
+# (macOS /bin/bash) keeps the backslash of a \' REPLACEMENT, so the inline form
+# doubles a quote into \'\' there while producing '' on bash 4+. Same shape as
+# _sqlite_sync_lit_into in sqlite-sync.sh, which documents the same hazard.
+_AGMSG_SQ="'"
 
 # #777: same argv-length exposure on the display path. Capping --limit does not bound this
 # one either, because a single long body can carry it past the ceiling on its own.
@@ -112,15 +110,25 @@ trap 'rm -f "$_agmsg_rows_sql"' EXIT HUP INT TERM
   printf "%s\n" "       replace(replace(${_AGMSG_SQL_BODY_DISPLAY}, char(13), ''), char(10), char(30)) || char(31) ||"
   printf "%s\n" "       json_extract(value,'\$.at') || char(31) ||"
   printf "%s\n" "       json_extract(value,'\$.id')"
+  # In a UTF-8 locale, Bash replacement can be slow on large inputs containing non-ASCII text.
+  # Quoting only touches ASCII bytes. Keep the locale change in the subshells.
   if [ "$MERGED" = 1 ]; then
     # The window and the fetched page overlap or sit side by side: one row per
     # message id, in time order.
     printf "FROM (SELECT value, MIN(key) AS k FROM json_each('"
-    _history_sql_array <<< "$HIST_JSONL"
+    (
+      export LC_ALL=C
+      v=$(paste -sd, - <<< "$HIST_JSONL") || exit
+      printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+    ) || exit 13
     printf "') GROUP BY json_extract(value,'\$.id')) ORDER BY json_extract(value,'\$.at'), k;\n"
   else
     printf "FROM json_each('"
-    _history_sql_array <<< "$HIST_JSONL"
+    (
+      export LC_ALL=C
+      v=$(paste -sd, - <<< "$HIST_JSONL") || exit
+      printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+    ) || exit 13
     printf "');\n"
   fi
 } > "$_agmsg_rows_sql"
@@ -173,8 +181,11 @@ _history_unread_ids() {
     sql=$(mktemp "${TMPDIR:-/tmp}/agmsg-history-unread.XXXXXX") || return
     {
       printf "SELECT json_extract(value,'\$.id') FROM json_each('"
-      _history_sql_array <<< "$unread"
-      printf "');\n"
+      (
+        export LC_ALL=C
+        v=$(paste -sd, - <<< "$unread") || exit
+        printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+      ) && printf "');\n"
     } > "$sql" && agmsg_sqlite -batch ':memory:' < "$sql" || rc=$?
     rm -f "$sql"
     return "$rc"
