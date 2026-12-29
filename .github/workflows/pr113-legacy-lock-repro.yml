@@ -1,0 +1,150 @@
+name: pr113-legacy-lock-repro
+
+on:
+  push:
+    branches:
+      - experiment/pr113-rollout-rehearsal
+    paths:
+      - .github/workflows/pr113-legacy-lock-repro.yml
+
+permissions:
+  contents: read
+
+env:
+  OLD_SHA: 260657b918b45b808748cca30edf722795794dc0
+  NEW_SHA: 33de7d10e8ef76dd2b6b7c48037999227525914c
+  WINDOWS_SQLITE_VERSION: "3.53.4"
+  WINDOWS_SQLITE_YEAR: "2026"
+  WINDOWS_SQLITE_BUILD: "3530400"
+  WINDOWS_SQLITE_SHA256: "f46ee2475de4cbe287e6e5f7d43c838796b14e7379cd216bdbb28d391429f9fc"
+
+jobs:
+  legacy-lock-repro:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout old and new
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          git clone --depth 1 https://github.com/joelmitz/agmsg.git "$RUNNER_TEMP/src/repo"
+          git -C "$RUNNER_TEMP/src/repo" fetch --depth 1 origin "$OLD_SHA" "$NEW_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/old" "$OLD_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/new" "$NEW_SHA"
+
+      - name: Install sqlite3
+        shell: pwsh
+        run: |
+          $url = "https://www.sqlite.org/$env:WINDOWS_SQLITE_YEAR/sqlite-tools-win-x64-$env:WINDOWS_SQLITE_BUILD.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "sqlite.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:WINDOWS_SQLITE_SHA256) { throw "sqlite sha256 mismatch: $actual" }
+          $dest = Join-Path $env:RUNNER_TEMP "sqlite"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+
+      - name: Reproduce case A (with run/install-op.lock.db) and case B (moved aside)
+        run: |
+          set -euo pipefail
+          FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/rehlock.XXXXXX")"
+          BK="$FAKE_HOME/legacy-lock"
+          mkdir -p "$BK"
+          SK="$FAKE_HOME/.agents/skills/agmsg"
+          ST="$FAKE_HOME/.agmsg/agmsg"
+          export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME/bin"
+
+          # 1. Install OLD_SHA in-place
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
+          if [ -L "$SK/run" ]; then
+            for p in run db teams ext-tools .trash; do
+              MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")" 2>/dev/null || command rm -f "$SK/$p"
+              command mv "$ST/$p" "$SK/$p"
+            done
+          fi
+
+          # 2. Seed team messages, unread, and read_cursors
+          bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/send.sh" demo alice bob 'legacy lock repro msg 1'
+          bash "$SK/scripts/send.sh" demo alice bob 'legacy lock repro msg 2'
+          bash "$SK/scripts/send.sh" demo alice bob 'legacy lock repro msg 3'
+          bash "$SK/scripts/inbox.sh" demo bob >/dev/null
+          bash "$SK/scripts/send.sh" demo alice bob 'legacy lock repro unread 4'
+          bash "$SK/scripts/send.sh" demo alice bob 'legacy lock repro unread 5'
+
+          # 3. Create legacy lock DB inside run/
+          LOCK="$SK/run/install-op.lock.db"
+          sqlite3 "$LOCK" "CREATE TABLE IF NOT EXISTS legacy_lock(k TEXT PRIMARY KEY, v TEXT);"
+          echo "LOCK_SIZE=$(wc -c < "$LOCK" | tr -d ' ')"
+
+          DB="$SK/db/messages.db"
+          orig_count="$(bash "$SK/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          orig_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          orig_cur="$(sqlite3 "$DB" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
+          orig_unread="$(sqlite3 "$DB" "SELECT count(*) FROM events s WHERE s.type='message_sent' AND s.team='demo' AND s.to_agent='bob' AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='message_read' AND r.team=s.team AND r.agent='bob' AND r.msg_id=s.id);")"
+          echo "ORIG count=$orig_count hash=$orig_hash cur=$orig_cur unread=$orig_unread"
+
+          # 4. Case A: update WITH run/install-op.lock.db present
+          echo "=== CASE A START ==="
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 | tee "$FAKE_HOME/update-A.log"
+          caseA_err=0
+          if grep -E "could not move .*run to .*run" "$FAKE_HOME/update-A.log"; then
+            caseA_err=1
+          fi
+          echo "CASE_A_RUN_MOVE_ERROR=$caseA_err"
+          for p in run db teams ext-tools .trash; do
+            is_l=false; [ -L "$SK/$p" ] && is_l=true
+            is_ef=false; [ "$SK/$p" -ef "$ST/$p" ] 2>/dev/null && is_ef=true
+            dest_ex=false; [ -e "$ST/$p" ] && dest_ex=true
+            echo "CASE_A part=$p -L=$is_l -ef=$is_ef dest_exists=$dest_ex"
+          done
+          if [ "$caseA_err" != "1" ]; then
+            echo "CASE_A_UNEXPECTED: expected run move error"; exit 1
+          fi
+          if [ -L "$SK/run" ] || [ -e "$ST/run" ]; then
+            echo "CASE_A_UNEXPECTED: run should not have moved"; exit 1
+          fi
+          for p in db teams ext-tools .trash; do
+            if [ ! -L "$SK/$p" ] || ! [ "$SK/$p" -ef "$ST/$p" ]; then
+              echo "CASE_A_UNEXPECTED: $p should have moved and linked"; exit 1
+            fi
+          done
+          echo "CASE_A_VERIFIED=true"
+
+          # 5. Case B: move ONLY run/install-op.lock.db outside run/, then update again
+          echo "=== CASE B START ==="
+          mv "$LOCK" "$BK/install-op.lock.db"
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 | tee "$FAKE_HOME/update-B.log"
+          caseB_err=0
+          if grep -E "could not move|only partly moved|state of 'agmsg' stays in" "$FAKE_HOME/update-B.log"; then
+            caseB_err=1
+          fi
+          echo "CASE_B_MOVE_ERROR=$caseB_err"
+          for p in run db teams ext-tools .trash; do
+            is_l=false; [ -L "$SK/$p" ] && is_l=true
+            is_ef=false; [ "$SK/$p" -ef "$ST/$p" ] 2>/dev/null && is_ef=true
+            dest_ex=false; [ -e "$ST/$p" ] && dest_ex=true
+            echo "CASE_B part=$p -L=$is_l -ef=$is_ef dest_exists=$dest_ex"
+          done
+          if [ "$caseB_err" != "0" ]; then
+            echo "CASE_B_UNEXPECTED: move error occurred after moving legacy lock"; exit 1
+          fi
+          for p in run db teams ext-tools .trash; do
+            if [ ! -L "$SK/$p" ] || ! [ "$SK/$p" -ef "$ST/$p" ]; then
+              echo "CASE_B_UNEXPECTED: $p is not linked properly"; exit 1
+            fi
+          done
+
+          new_count="$(bash "$SK/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          new_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          new_cur="$(sqlite3 "$DB" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
+          new_unread="$(sqlite3 "$DB" "SELECT count(*) FROM events s WHERE s.type='message_sent' AND s.team='demo' AND s.to_agent='bob' AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='message_read' AND r.team=s.team AND r.agent='bob' AND r.msg_id=s.id);")"
+          echo "NEW  count=$new_count hash=$new_hash cur=$new_cur unread=$new_unread"
+          if [ "$orig_count" != "$new_count" ] || [ "$orig_hash" != "$new_hash" ] || [ "$orig_cur" != "$new_cur" ] || [ "$orig_unread" != "$new_unread" ]; then
+            echo "CASE_B_DATA_MISMATCH=true"; exit 1
+          fi
+          echo "CASE_B_VERIFIED=true"
+          rm -rf "$FAKE_HOME"
