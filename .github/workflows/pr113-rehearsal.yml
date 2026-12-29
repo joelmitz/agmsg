@@ -238,9 +238,10 @@ jobs:
           PY
           python3 "$FAKE_HOME2/hold_lock.py" "$SK2/db/messages.db" "$FAKE_HOME2/lock_ready" "$FAKE_HOME2/lock_release" &
           wpid=$!
-          for _ in range(60):
+          for _ in $(seq 1 60); do
             if [ -f "$FAKE_HOME2/lock_ready" ]; then break; fi
             sleep 0.25
+          done
           if [ ! -f "$FAKE_HOME2/lock_ready" ]; then echo "LOCK_NOT_ACQUIRED"; exit 1; fi
           echo "CASE2B_LOCK_CONFIRMED=true"
 
