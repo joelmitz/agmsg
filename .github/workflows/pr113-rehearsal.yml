@@ -64,7 +64,7 @@ jobs:
             rmdir "$ST" 2>/dev/null || true
           fi
           echo "=== BEFORE STATE ==="
-          ls -ld "$SK/run" "$SK/db" "$SK/teams" "$SK/.trash"
+          ls -ld "$SK/run" "$SK/db" "$SK/.trash"
 
           bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
           bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
@@ -193,8 +193,23 @@ jobs:
           wait "$spid" 2>/dev/null || true
           rm -f "$SK/run/remote-sync-demo.pid"
 
-          echo "=== CASE 2B: separate process holding DB open ==="
-          python3 - "$SK/db/messages.db" <<'PY' &
+          echo "=== CASE 2B: separate process holding DB open (fresh FAKE_HOME) ==="
+          FAKE_HOME2="$(mktemp -d "${TMPDIR:-/tmp}/reh2b.XXXXXX")"
+          SK2="$FAKE_HOME2/.agents/skills/agmsg"
+          ST2="$FAKE_HOME2/.agmsg/agmsg"
+          export HOME="$FAKE_HOME2" AGMSG_HOME="$FAKE_HOME2/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME2/bin"
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
+          if [ -L "$SK2/run" ]; then
+            for p in run db teams ext-tools .trash; do
+              MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK2/$p")" 2>/dev/null || command rm -f "$SK2/$p"
+              command mv "$ST2/$p" "$SK2/$p"
+            done
+            command rm -f "$ST2/.owner"
+            rmdir "$ST2" 2>/dev/null || true
+          fi
+          bash "$SK2/scripts/join.sh" demo alice claude-code "$FAKE_HOME2/proj"
+          bash "$SK2/scripts/send.sh" demo alice alice 'writer test message 2b'
+          python3 - "$SK2/db/messages.db" <<'PY' &
           import sqlite3, sys, time
           c = sqlite3.connect(sys.argv[1])
           c.execute("BEGIN IMMEDIATE")
@@ -206,11 +221,15 @@ jobs:
           sleep 2
           out2b="$(bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 || true)"
           echo "$out2b" | grep -E "stays in|not moved|moving|Update complete|could not|refus|error" || true
-          st2b="$(agmsg_state_marker_get "$SK" state)"
-          is_l2b=false; [ -L "$SK/db" ] && is_l2b=true
+          st2b="$(agmsg_state_marker_get "$SK2" state)"
+          is_l2b=false; [ -L "$SK2/db" ] && is_l2b=true
           printf 'CASE2B state=%s db_is_link=%s\n' "$st2b" "$is_l2b"
           wait "$wpid" 2>/dev/null || true
-          printf 'CASE2B integrity=%s\n' "$(sqlite3 "$SK/db/messages.db" 'PRAGMA integrity_check;')"
+          printf 'CASE2B integrity=%s\n' "$(sqlite3 "$SK2/db/messages.db" 'PRAGMA integrity_check;')"
+          for p in run db teams ext-tools .trash; do
+            if [ -L "$SK2/$p" ]; then MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK2/$p")" 2>/dev/null || true; fi
+          done
+          rm -rf "$FAKE_HOME2"
           for p in run db teams ext-tools .trash; do
             if [ -L "$SK/$p" ]; then rmdir "$SK/$p" 2>/dev/null || true; fi
           done
