@@ -50,27 +50,21 @@ jobs:
           FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/reh1.XXXXXX")"
           SK="$FAKE_HOME/.agents/skills/agmsg"
           ST="$FAKE_HOME/.agmsg/agmsg"
-          BIN="$FAKE_HOME/bin"
-          export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$BIN"
+          export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME/bin"
 
           bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
-          # Demote fresh install to legacy in-place layout if already linked
           if [ -L "$SK/run" ]; then
             for p in run db teams ext-tools .trash; do
-              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")" 2>/dev/null || command rm -f "$SK/$p"
               command mv "$ST/$p" "$SK/$p"
             done
             command rm -f "$ST/.owner"
             rmdir "$ST" 2>/dev/null || true
           fi
-          echo "=== BEFORE STATE ==="
-          ls -ld "$SK/run" "$SK/db" "$SK/.trash"
-
           bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
           bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
           bash "$SK/scripts/send.sh" demo alice bob '日本語テストの初期メッセージです'
           bash "$SK/scripts/inbox.sh" demo bob --quiet >/dev/null || true
-          # Seed 3000 Japanese dummy messages + leave 20 unread for bob
           python3 - "$SK/db/messages.db" <<'PY'
           import sqlite3, sys, uuid
           db = sqlite3.connect(sys.argv[1])
@@ -106,31 +100,36 @@ jobs:
           before="$(snap BEFORE "$SK/db/messages.db")"
           echo "$before"
 
-          echo "=== UPDATE TO NEW ==="
-          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null
+          echo "=== UPDATE TO NEW (FULL OUTPUT) ==="
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1
 
           echo "=== AFTER LINKS ==="
           source "$SK/scripts/lib/state-root.sh"
           printf 'state_marker=%s\n' "$(agmsg_state_marker_get "$SK" state)"
           for p in run db teams ext-tools .trash; do
-            is_l=false; [ -L "$SK/$p" ] && is_l=true
-            is_ef=false; [ "$SK/$p" -ef "$ST/$p" ] && is_ef=true
+            is_l=false; if [ -L "$SK/$p" ]; then is_l=true; fi
+            is_ef=false; if [ "$SK/$p" -ef "$ST/$p" ]; then is_ef=true; fi
             lt="$(AGMSG_P="$(cygpath -w "$SK/$p")" powershell.exe -NoProfile -NonInteractive -Command '(Get-Item -LiteralPath $env:AGMSG_P -Force).LinkType' | tr -d '\r')"
             printf 'part=%s -L=%s -ef=%s LinkType=%s\n' "$p" "$is_l" "$is_ef" "$lt"
-            [ "$is_l" = true ] && [ "$is_ef" = true ] && [ "$lt" = Junction ]
+            if [ "$is_l" != true ] || [ "$is_ef" != true ] || [ "$lt" != Junction ]; then
+              echo "LINK_CHECK_FAILED=$p"; exit 1
+            fi
           done
 
           after="$(snap AFTER "$ST/db/messages.db")"
           echo "$after"
           b_rest="${before#BEFORE }"
           a_rest="${after#AFTER }"
-          [ "$b_rest" = "$a_rest" ] && echo "HASH_AND_CURSOR_MATCH=true" || { echo "HASH_AND_CURSOR_MATCH=false"; exit 1; }
+          if [ "$b_rest" != "$a_rest" ]; then echo "HASH_AND_CURSOR_MATCH=false"; exit 1; fi
+          echo "HASH_AND_CURSOR_MATCH=true"
 
-          # Safe cleanup: unlink junctions with cmd rmdir first, verify target intact
+          # Safe cleanup: unlink junctions with cmd rmdir first, verify ALL 5 target dirs remain intact
           for p in run db teams ext-tools .trash; do
             MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")"
+            if [ ! -d "$ST/$p" ]; then echo "TARGET_MISSING_AFTER_UNLINK=$p"; exit 1; fi
           done
-          [ -f "$ST/db/messages.db" ] && echo "TARGET_INTACT_AFTER_UNLINK=true" || { echo "TARGET_INTACT_AFTER_UNLINK=false"; exit 1; }
+          if [ ! -f "$ST/db/messages.db" ]; then echo "TARGET_DB_MISSING=true"; exit 1; fi
+          echo "ALL_5_TARGETS_INTACT_AFTER_UNLINK=true"
           rm -rf "$FAKE_HOME"
 
   job2-writer-running:
@@ -160,40 +159,49 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           Add-Content -Path $env:GITHUB_PATH -Value $dest
 
-      - name: Test migration blocked when writers are active
+      - name: Test 2A engine auto-stop and 2B partial migration then resume
         run: |
           set -euo pipefail
-          FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/reh2.XXXXXX")"
+          echo "=== CASE 2A: remote-sync pidfile alive (verify terminated after update) ==="
+          FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/reh2a.XXXXXX")"
           SK="$FAKE_HOME/.agents/skills/agmsg"
           ST="$FAKE_HOME/.agmsg/agmsg"
           export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME/bin"
           bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
           if [ -L "$SK/run" ]; then
             for p in run db teams ext-tools .trash; do
-              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")" 2>/dev/null || command rm -f "$SK/$p"
               command mv "$ST/$p" "$SK/$p"
             done
             command rm -f "$ST/.owner"
             rmdir "$ST" 2>/dev/null || true
           fi
           bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
-          bash "$SK/scripts/send.sh" demo alice alice 'writer test message'
-
-          echo "=== CASE 2A: remote-sync pidfile alive ==="
-          sleep 60 &
+          bash "$SK/scripts/send.sh" demo alice alice 'case2a message'
+          sleep 120 &
           spid=$!
           echo "$spid" > "$SK/run/remote-sync-demo.pid"
-          out2a="$(bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 || true)"
-          echo "$out2a" | grep -E "stays in|not moved|running|Update complete|refus" || true
-          source "$SK/scripts/lib/state-root.sh"
-          st2a="$(agmsg_state_marker_get "$SK" state)"
-          is_l2a=false; [ -L "$SK/db" ] && is_l2a=true
-          printf 'CASE2A state=%s db_is_link=%s\n' "$st2a" "$is_l2a"
-          kill "$spid" 2>/dev/null || true
-          wait "$spid" 2>/dev/null || true
-          rm -f "$SK/run/remote-sync-demo.pid"
+          if kill -0 "$spid" 2>/dev/null; then echo "CASE2A_PID_ALIVE_BEFORE=true"; else echo "CASE2A_PID_ALIVE_BEFORE=false"; exit 1; fi
+          rc2a=0
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 || rc2a=$?
+          printf 'CASE2A_UPDATE_RC=%s\n' "$rc2a"
+          if kill -0 "$spid" 2>/dev/null; then
+            echo "CASE2A_PID_ALIVE_AFTER=true"
+            kill "$spid" 2>/dev/null || true
+            wait "$spid" 2>/dev/null || true
+          else
+            echo "CASE2A_PID_ALIVE_AFTER=false"
+          fi
+          for p in run db teams ext-tools .trash; do
+            is_l=false; if [ -L "$SK/$p" ]; then is_l=true; fi
+            printf 'CASE2A part=%s -L=%s\n' "$p" "$is_l"
+          done
+          for p in run db teams ext-tools .trash; do
+            if [ -L "$SK/$p" ]; then MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")"; fi
+          done
+          rm -rf "$FAKE_HOME"
 
-          echo "=== CASE 2B: separate process holding DB open (fresh FAKE_HOME) ==="
+          echo "=== CASE 2B: independent DB writer lock -> partial migration -> send -> resume ==="
           FAKE_HOME2="$(mktemp -d "${TMPDIR:-/tmp}/reh2b.XXXXXX")"
           SK2="$FAKE_HOME2/.agents/skills/agmsg"
           ST2="$FAKE_HOME2/.agmsg/agmsg"
@@ -208,34 +216,83 @@ jobs:
             rmdir "$ST2" 2>/dev/null || true
           fi
           bash "$SK2/scripts/join.sh" demo alice claude-code "$FAKE_HOME2/proj"
-          bash "$SK2/scripts/send.sh" demo alice alice 'writer test message 2b'
-          python3 - "$SK2/db/messages.db" <<'PY' &
-          import sqlite3, sys, time
-          c = sqlite3.connect(sys.argv[1])
+          bash "$SK2/scripts/join.sh" demo bob claude-code "$FAKE_HOME2/proj"
+          bash "$SK2/scripts/send.sh" demo alice bob 'case2b before message 日本語'
+          before_count="$(bash "$SK2/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          before_hash="$(bash "$SK2/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          before_cur="$(sqlite3 "$SK2/db/messages.db" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
+
+          python3 - "$SK2/db/messages.db" "$FAKE_HOME2/lock_ready" "$FAKE_HOME2/lock_release" <<'PY' &
+          import os, sqlite3, sys, time
+          db_path, ready, rel = sys.argv[1], sys.argv[2], sys.argv[3]
+          c = sqlite3.connect(db_path)
           c.execute("BEGIN IMMEDIATE")
-          time.sleep(25)
+          with open(ready, "w") as f:
+              f.write("locked\n")
+          for _ in range(120):
+              if os.path.exists(rel):
+                  break
+              time.sleep(0.5)
           c.rollback()
           c.close()
           PY
           wpid=$!
-          sleep 2
-          out2b="$(bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 || true)"
-          echo "$out2b" | grep -E "stays in|not moved|moving|Update complete|could not|refus|error" || true
-          st2b="$(agmsg_state_marker_get "$SK2" state)"
-          is_l2b=false; [ -L "$SK2/db" ] && is_l2b=true
-          printf 'CASE2B state=%s db_is_link=%s\n' "$st2b" "$is_l2b"
-          wait "$wpid" 2>/dev/null || true
-          printf 'CASE2B integrity=%s\n' "$(sqlite3 "$SK2/db/messages.db" 'PRAGMA integrity_check;')"
-          for p in run db teams ext-tools .trash; do
-            if [ -L "$SK2/$p" ]; then MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK2/$p")" 2>/dev/null || true; fi
-          done
-          rm -rf "$FAKE_HOME2"
-          for p in run db teams ext-tools .trash; do
-            if [ -L "$SK/$p" ]; then rmdir "$SK/$p" 2>/dev/null || true; fi
-          done
-          rm -rf "$FAKE_HOME"
+          for _ in range(60):
+            if [ -f "$FAKE_HOME2/lock_ready" ]; then break; fi
+            sleep 0.25
+          if [ ! -f "$FAKE_HOME2/lock_ready" ]; then echo "LOCK_NOT_ACQUIRED"; exit 1; fi
+          echo "CASE2B_LOCK_CONFIRMED=true"
 
-  job3-sqlite-backup-restore:
+          echo "--- CASE 2B UPDATE #1 (FULL OUTPUT) ---"
+          rc2b1=0
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 || rc2b1=$?
+          printf 'CASE2B_UPDATE1_RC=%s\n' "$rc2b1"
+          source "$SK2/scripts/lib/state-root.sh"
+          printf 'CASE2B_AFTER1_STATE=%s\n' "$(agmsg_state_marker_get "$SK2" state)"
+          for p in run db teams ext-tools .trash; do
+            is_l=false; if [ -L "$SK2/$p" ]; then is_l=true; fi
+            printf 'CASE2B_AFTER1 part=%s -L=%s\n' "$p" "$is_l"
+          done
+          if [ -L "$SK2/db" ]; then echo "EXPECTED_DB_UNMOVED_FAILED"; touch "$FAKE_HOME2/lock_release"; wait "$wpid" || true; exit 1; fi
+
+          # Release DB lock holder
+          touch "$FAKE_HOME2/lock_release"
+          wait "$wpid" || true
+          echo "CASE2B_LOCK_RELEASED=true"
+
+          # Send a new message while in partial migration state (run linked, db in place)
+          bash "$SK2/scripts/send.sh" demo alice bob 'case2b during partial migration 日本語'
+          mid_count="$(bash "$SK2/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          mid_hash="$(bash "$SK2/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          printf 'CASE2B_MID count=%s hash=%s\n' "$mid_count" "$mid_hash"
+
+          echo "--- CASE 2B UPDATE #2 (RESUME, FULL OUTPUT) ---"
+          rc2b2=0
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 || rc2b2=$?
+          printf 'CASE2B_UPDATE2_RC=%s\n' "$rc2b2"
+          if [ "$rc2b2" -ne 0 ]; then echo "CASE2B_UPDATE2_FAILED"; exit 1; fi
+          for p in run db teams ext-tools .trash; do
+            if ! [ -L "$SK2/$p" ] || ! [ "$SK2/$p" -ef "$ST2/$p" ]; then
+              echo "CASE2B_RESUME_LINK_FAILED=$p"; exit 1
+            fi
+          done
+          after_count="$(bash "$SK2/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          after_hash="$(bash "$SK2/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          after_cur="$(sqlite3 "$ST2/db/messages.db" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
+          after_int="$(sqlite3 "$ST2/db/messages.db" "PRAGMA integrity_check;")"
+          printf 'CASE2B_AFTER count=%s hash=%s cur=%s integrity=%s\n' "$after_count" "$after_hash" "$after_cur" "$after_int"
+          if [ "$after_count" != "$mid_count" ] || [ "$after_hash" != "$mid_hash" ] || [ "$after_cur" != "$before_cur" ] || [ "$after_int" != ok ]; then
+            echo "CASE2B_RESUME_DATA_MISMATCH"; exit 1
+          fi
+          echo "CASE2B_RESUME_ALL_OK=true"
+          for p in run db teams ext-tools .trash; do
+            MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK2/$p")"
+            if [ ! -d "$ST2/$p" ]; then echo "CASE2B_TARGET_MISSING=$p"; exit 1; fi
+          done
+          echo "CASE2B_ALL_5_TARGETS_INTACT=true"
+          rm -rf "$FAKE_HOME2"
+
+  job3-tar-backup-restore:
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
@@ -261,62 +318,77 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $dest -Force
           Add-Content -Path $env:GITHUB_PATH -Value $dest
 
-      - name: Verify WAL-inclusive sqlite3 .backup and restore
+      - name: Verify tar backup and restore of db/teams/run after writer stop
         run: |
           set -euo pipefail
           FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/reh3.XXXXXX")"
+          BK="$FAKE_HOME/backup"
+          mkdir -p "$BK"
           SK="$FAKE_HOME/.agents/skills/agmsg"
           ST="$FAKE_HOME/.agmsg/agmsg"
           export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME/bin"
           bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
           if [ -L "$SK/run" ]; then
             for p in run db teams ext-tools .trash; do
-              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")" 2>/dev/null || command rm -f "$SK/$p"
               command mv "$ST/$p" "$SK/$p"
             done
           fi
           bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
           bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
           bash "$SK/scripts/send.sh" demo alice bob 'WAL init message'
-          DB="$SK/db/messages.db"
-          sqlite3 "$DB" "PRAGMA journal_mode=WAL;"
-          # Keep an open reader so 100 new WAL rows stay in .db-wal
-          python3 - "$DB" <<'PY'
-          import sqlite3, sys, uuid
-          reader = sqlite3.connect(sys.argv[1])
-          reader.execute("BEGIN")
-          reader.execute("SELECT count(*) FROM events").fetchone()
-          w = sqlite3.connect(sys.argv[1])
+          python3 - "$SK/db/messages.db" <<'PY'
+          import sqlite3, sys
+          db = sqlite3.connect(sys.argv[1])
+          db.execute("PRAGMA journal_mode=WAL")
+          cur = db.cursor()
+          cur.execute("BEGIN")
           for i in range(1, 3001):
-              mid = f"wal-{i:05d}"
-              body = f"WAL検証ダミー {i:04d} 日本語"
+              mid = f"tar-{i:05d}"
+              body = f"tar復元検証ダミー {i:04d} 日本語"
               at = "2026-12-29T13:00:00Z"
-              w.execute("INSERT INTO messages(team,from_agent,to_agent,body,created_at) VALUES('demo','alice','bob',?,?)", (body, at))
-              lid = w.execute("SELECT last_insert_rowid()").fetchone()[0]
-              w.execute("INSERT INTO events(type,id,team,from_agent,to_agent,body,at,legacy_id) VALUES('message_sent',?,'demo','alice','bob',?,?,?)", (mid, body, at, lid))
-          w.commit()
-          # Copy main db only (bad method) vs sqlite3 .backup (good method)
-          import shutil
-          shutil.copy2(sys.argv[1], sys.argv[1] + ".raw_copy")
-          bk = sqlite3.connect(sys.argv[1] + ".backup")
-          w.backup(bk)
-          bk.close()
-          w.close()
-          reader.close()
+              cur.execute("INSERT INTO messages(team,from_agent,to_agent,body,created_at) VALUES('demo','alice','bob',?,?)", (body, at))
+              lid = cur.lastrowid
+              cur.execute("INSERT INTO events(type,id,team,from_agent,to_agent,body,at,legacy_id) VALUES('message_sent',?,'demo','alice','bob',?,?,?)", (mid, body, at, lid))
+              if i <= 2975:
+                  cur.execute("INSERT INTO events(type,id,team,agent,msg_id,at) VALUES('message_read',?,'demo','bob',?,?)", (f"tread-{i:05d}", mid, at))
+          cur.execute("INSERT OR REPLACE INTO read_cursors(team,agent,local_position) VALUES('demo','bob',2975)")
+          db.commit()
+          db.close()
           PY
-          raw_cnt="$(sqlite3 "$DB.raw_copy" "SELECT count(*) FROM events WHERE type='message_sent' AND id LIKE 'wal-%';" 2>/dev/null || echo ERR)"
-          bak_cnt="$(sqlite3 "$DB.backup" "SELECT count(*) FROM events WHERE type='message_sent' AND id LIKE 'wal-%';")"
-          orig_hash="$(sqlite3 "$DB" "SELECT id,body FROM events WHERE type='message_sent' ORDER BY seq;" | sha256sum | cut -d' ' -f1)"
-          bak_hash="$(sqlite3 "$DB.backup" "SELECT id,body FROM events WHERE type='message_sent' ORDER BY seq;" | sha256sum | cut -d' ' -f1)"
-          bak_int="$(sqlite3 "$DB.backup" "PRAGMA integrity_check;")"
-          printf 'WAL_RAW_COPY_COUNT=%s\nWAL_BACKUP_COUNT=%s\nORIG_HASH=%s\nBACKUP_HASH=%s\nBACKUP_INTEGRITY=%s\n' \
-            "$raw_cnt" "$bak_cnt" "$orig_hash" "$bak_hash" "$bak_int"
-          [ "$bak_cnt" = 3000 ] && [ "$orig_hash" = "$bak_hash" ] && [ "$bak_int" = ok ]
-          # Restore solely from backup into fresh path
-          mkdir -p "$FAKE_HOME/restored"
-          cp "$DB.backup" "$FAKE_HOME/restored/messages.db"
-          rest_hash="$(sqlite3 "$FAKE_HOME/restored/messages.db" "SELECT id,body FROM events WHERE type='message_sent' ORDER BY seq;" | sha256sum | cut -d' ' -f1)"
-          [ "$rest_hash" = "$orig_hash" ] && echo "RESTORE_MATCH=true" || { echo "RESTORE_MATCH=false"; exit 1; }
+          # Writers are stopped here; take folder tars matching production procedure (db includes -wal/-shm if present)
+          orig_count="$(bash "$SK/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          orig_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          orig_cur="$(sqlite3 "$SK/db/messages.db" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
+          orig_unread="$(sqlite3 "$SK/db/messages.db" "SELECT count(*) FROM events s WHERE s.type='message_sent' AND s.team='demo' AND s.to_agent='bob' AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='message_read' AND r.team=s.team AND r.agent='bob' AND r.msg_id=s.id);")"
+
+          tar czf "$BK/db-before.tar.gz" -C "$SK" db
+          tar czf "$BK/teams-before.tar.gz" -C "$SK" teams
+          tar czf "$BK/run-before.tar.gz" -C "$SK" run
+          for f in db-before.tar.gz teams-before.tar.gz run-before.tar.gz; do
+            tar tzf "$BK/$f" >/dev/null
+          done
+
+          # Restore ONLY from those tars into a fresh skill directory
+          REST="$FAKE_HOME/restored/.agents/skills/agmsg"
+          mkdir -p "$REST"
+          cp -r "$SK/scripts" "$SK/templates" "$REST/"
+          tar xzf "$BK/db-before.tar.gz" -C "$REST"
+          tar xzf "$BK/teams-before.tar.gz" -C "$REST"
+          tar xzf "$BK/run-before.tar.gz" -C "$REST"
+
+          rest_count="$(HOME="$FAKE_HOME/restored" bash "$REST/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          rest_hash="$(HOME="$FAKE_HOME/restored" bash "$REST/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          rest_cur="$(sqlite3 "$REST/db/messages.db" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
+          rest_unread="$(sqlite3 "$REST/db/messages.db" "SELECT count(*) FROM events s WHERE s.type='message_sent' AND s.team='demo' AND s.to_agent='bob' AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='message_read' AND r.team=s.team AND r.agent='bob' AND r.msg_id=s.id);")"
+          rest_int="$(sqlite3 "$REST/db/messages.db" "PRAGMA integrity_check;")"
+          printf 'ORIG count=%s hash=%s cur=%s unread=%s\nREST count=%s hash=%s cur=%s unread=%s integrity=%s\n' \
+            "$orig_count" "$orig_hash" "$orig_cur" "$orig_unread" \
+            "$rest_count" "$rest_hash" "$rest_cur" "$rest_unread" "$rest_int"
+          if [ "$orig_count" != "$rest_count" ] || [ "$orig_hash" != "$rest_hash" ] || [ "$orig_cur" != "$rest_cur" ] || [ "$orig_unread" != "$rest_unread" ] || [ "$rest_int" != ok ]; then
+            echo "TAR_RESTORE_MATCH=false"; exit 1
+          fi
+          echo "TAR_RESTORE_MATCH=true"
           rm -rf "$FAKE_HOME"
 
   job4-rollback-and-old-update:
@@ -356,7 +428,7 @@ jobs:
           bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
           if [ -L "$SK/run" ]; then
             for p in run db teams ext-tools .trash; do
-              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")" 2>/dev/null || command rm -f "$SK/$p"
               command mv "$ST/$p" "$SK/$p"
             done
             command rm -f "$ST/.owner"
@@ -366,32 +438,40 @@ jobs:
           bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
           bash "$SK/scripts/send.sh" demo alice bob '戻し検証用の日本語メッセージ'
           before_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
-          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null >/dev/null
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1
+
           echo "=== CASE 4A: old install.sh --update on junction layout ==="
           old_rc=0
-          old_out="$(bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg --update </dev/null 2>&1)" || old_rc=$?
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg --update </dev/null 2>&1 || old_rc=$?
           printf 'OLD_UPDATE_RC=%s\n' "$old_rc"
-          echo "$old_out" | grep -E "stays in|not moved|moving|Update complete|error|refus" || true
+          if [ "$old_rc" -ne 0 ]; then echo "4A_FAILED_RC"; exit 1; fi
           for p in run db teams ext-tools .trash; do
-            printf '4A part=%s -L=%s -ef=%s\n' "$p" "$([ -L "$SK/$p" ] && echo true || echo false)" "$([ "$SK/$p" -ef "$ST/$p" ] && echo true || echo false)"
+            is_l=false; if [ -L "$SK/$p" ]; then is_l=true; fi
+            is_ef=false; if [ "$SK/$p" -ef "$ST/$p" ]; then is_ef=true; fi
+            printf '4A part=%s -L=%s -ef=%s\n' "$p" "$is_l" "$is_ef"
+            if [ "$is_l" != true ] || [ "$is_ef" != true ]; then echo "4A_LINK_FAILED=$p"; exit 1; fi
           done
           after4a_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
-          [ "$before_hash" = "$after4a_hash" ] && echo "4A_HASH_MATCH=true" || echo "4A_HASH_MATCH=false"
+          if [ "$before_hash" != "$after4a_hash" ]; then echo "4A_HASH_MATCH=false"; exit 1; fi
+          echo "4A_HASH_MATCH=true"
 
           echo "=== CASE 4B: physical rollback (unlink junctions, move real dirs back) ==="
           for p in run db teams ext-tools .trash; do
-            [ -L "$SK/$p" ] && MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")"
-            [ -d "$ST/$p" ] || { echo "TARGET_MISSING=$p"; exit 1; }
+            MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")"
+            if [ ! -d "$ST/$p" ]; then echo "TARGET_MISSING=$p"; exit 1; fi
             command mv "$ST/$p" "$SK/$p"
           done
-          echo "TARGET_INTACT_AND_MOVED_BACK=true"
+          echo "ALL_5_TARGETS_INTACT_AND_MOVED_BACK=true"
           command rm -f "$ST/.owner"
           rmdir "$ST" 2>/dev/null || true
-          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg --update </dev/null >/dev/null
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg --update </dev/null 2>&1
           bash "$SK/scripts/send.sh" demo alice bob '戻し後の送信テスト'
           recv="$(bash "$SK/scripts/inbox.sh" demo bob)"
-          echo "$recv" | grep -qF '戻し後の送信テスト' && echo "4B_OLD_SEND_RECV=true" || { echo "4B_OLD_SEND_RECV=false"; exit 1; }
-          printf '4B_INTEGRITY=%s\n' "$(sqlite3 "$SK/db/messages.db" 'PRAGMA integrity_check;')"
+          if ! echo "$recv" | grep -qF '戻し後の送信テスト'; then echo "4B_OLD_SEND_RECV=false"; exit 1; fi
+          echo "4B_OLD_SEND_RECV=true"
+          int4b="$(sqlite3 "$SK/db/messages.db" 'PRAGMA integrity_check;')"
+          printf '4B_INTEGRITY=%s\n' "$int4b"
+          if [ "$int4b" != ok ]; then exit 1; fi
           rm -rf "$FAKE_HOME"
 
   job5-interrupted-resume:
@@ -431,7 +511,7 @@ jobs:
           bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
           if [ -L "$SK/run" ]; then
             for p in run db teams ext-tools .trash; do
-              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")" 2>/dev/null || command rm -f "$SK/$p"
               command mv "$ST/$p" "$SK/$p"
             done
             command rm -f "$ST/.owner"
@@ -442,21 +522,24 @@ jobs:
           bash "$SK/scripts/send.sh" demo alice bob '中断復帰テストの日本語メッセージ'
           before_count="$(bash "$SK/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
           before_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
-          # Simulate interruption after moving teams & db without creating links
           mkdir -p "$ST"
           command mv "$SK/teams" "$ST/teams"
           command mv "$SK/db" "$ST/db"
-          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null >/dev/null
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1
           for p in run db teams ext-tools .trash; do
-            [ -L "$SK/$p" ] && [ "$SK/$p" -ef "$ST/$p" ] || { echo "RESUME_FAILED=$p"; exit 1; }
+            if ! [ -L "$SK/$p" ] || ! [ "$SK/$p" -ef "$ST/$p" ]; then echo "RESUME_FAILED=$p"; exit 1; fi
           done
           after_count="$(bash "$SK/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
           after_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
-          printf 'BEFORE count=%s hash=%s\nAFTER count=%s hash=%s\n' "$before_count" "$before_hash" "$after_count" "$after_hash"
-          [ "$before_count" = "$after_count" ] && [ "$before_hash" = "$after_hash" ] && echo "RESUME_MATCH=true" || { echo "RESUME_MATCH=false"; exit 1; }
-          printf 'RESUME_INTEGRITY=%s\n' "$(sqlite3 "$ST/db/messages.db" 'PRAGMA integrity_check;')"
+          after_int="$(sqlite3 "$ST/db/messages.db" 'PRAGMA integrity_check;')"
+          printf 'BEFORE count=%s hash=%s\nAFTER count=%s hash=%s integrity=%s\n' "$before_count" "$before_hash" "$after_count" "$after_hash" "$after_int"
+          if [ "$before_count" != "$after_count" ] || [ "$before_hash" != "$after_hash" ] || [ "$after_int" != ok ]; then
+            echo "RESUME_MATCH=false"; exit 1
+          fi
+          echo "RESUME_MATCH=true"
           for p in run db teams ext-tools .trash; do
             MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")"
+            if [ ! -d "$ST/$p" ]; then echo "TARGET_MISSING=$p"; exit 1; fi
           done
-          [ -f "$ST/db/messages.db" ] && echo "TARGET_INTACT_AFTER_UNLINK=true" || exit 1
+          echo "ALL_5_TARGETS_INTACT_AFTER_UNLINK=true"
           rm -rf "$FAKE_HOME"
