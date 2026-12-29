@@ -64,7 +64,7 @@ jobs:
             rmdir "$ST" 2>/dev/null || true
           fi
           echo "=== BEFORE STATE ==="
-          ls -ld "$SK/run" "$SK/db" "$SK/teams" "$SK/ext-tools" "$SK/.trash"
+          ls -ld "$SK/run" "$SK/db" "$SK/teams" "$SK/.trash"
 
           bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
           bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
@@ -126,9 +126,9 @@ jobs:
           a_rest="${after#AFTER }"
           [ "$b_rest" = "$a_rest" ] && echo "HASH_AND_CURSOR_MATCH=true" || { echo "HASH_AND_CURSOR_MATCH=false"; exit 1; }
 
-          # Safe cleanup: rmdir junctions first, verify target intact
+          # Safe cleanup: unlink junctions with cmd rmdir first, verify target intact
           for p in run db teams ext-tools .trash; do
-            rmdir "$SK/$p"
+            MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")"
           done
           [ -f "$ST/db/messages.db" ] && echo "TARGET_INTACT_AFTER_UNLINK=true" || { echo "TARGET_INTACT_AFTER_UNLINK=false"; exit 1; }
           rm -rf "$FAKE_HOME"
@@ -258,6 +258,7 @@ jobs:
           fi
           bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
           bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/send.sh" demo alice bob 'WAL init message'
           DB="$SK/db/messages.db"
           sqlite3 "$DB" "PRAGMA journal_mode=WAL;"
           # Keep an open reader so 100 new WAL rows stay in .db-wal
@@ -360,7 +361,7 @@ jobs:
 
           echo "=== CASE 4B: physical rollback (unlink junctions, move real dirs back) ==="
           for p in run db teams ext-tools .trash; do
-            [ -L "$SK/$p" ] && rmdir "$SK/$p"
+            [ -L "$SK/$p" ] && MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")"
             [ -d "$ST/$p" ] || { echo "TARGET_MISSING=$p"; exit 1; }
             command mv "$ST/$p" "$SK/$p"
           done
@@ -436,7 +437,7 @@ jobs:
           [ "$before_count" = "$after_count" ] && [ "$before_hash" = "$after_hash" ] && echo "RESUME_MATCH=true" || { echo "RESUME_MATCH=false"; exit 1; }
           printf 'RESUME_INTEGRITY=%s\n' "$(sqlite3 "$ST/db/messages.db" 'PRAGMA integrity_check;')"
           for p in run db teams ext-tools .trash; do
-            rmdir "$SK/$p"
+            MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")"
           done
           [ -f "$ST/db/messages.db" ] && echo "TARGET_INTACT_AFTER_UNLINK=true" || exit 1
           rm -rf "$FAKE_HOME"
