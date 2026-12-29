@@ -99,7 +99,7 @@ fi
 # doubles a quote into \'\' there while producing '' on bash 4+. Same shape as
 # _sqlite_sync_lit_into in sqlite-sync.sh, which documents the same hazard.
 _AGMSG_SQ="'"
-_arr="[$(printf '%s' "$HIST_JSONL" | LC_ALL=C paste -sd, -)]"
+
 # #777: same argv-length exposure on the display path. Capping --limit does not bound this
 # one either, because a single long body can carry it past the ceiling on its own.
 _agmsg_rows_sql=$(mktemp "${TMPDIR:-/tmp}/agmsg-history-rows.XXXXXX") || exit 13
@@ -110,15 +110,25 @@ trap 'rm -f "$_agmsg_rows_sql"' EXIT HUP INT TERM
   printf "%s\n" "       replace(replace(${_AGMSG_SQL_BODY_DISPLAY}, char(13), ''), char(10), char(30)) || char(31) ||"
   printf "%s\n" "       json_extract(value,'\$.at') || char(31) ||"
   printf "%s\n" "       json_extract(value,'\$.id')"
+  # In a UTF-8 locale, Bash replacement can be slow on large inputs containing non-ASCII text.
+  # Quoting only touches ASCII bytes. Keep the locale change in the subshells.
   if [ "$MERGED" = 1 ]; then
     # The window and the fetched page overlap or sit side by side: one row per
     # message id, in time order.
     printf "FROM (SELECT value, MIN(key) AS k FROM json_each('"
-    printf '%s' "${_arr//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+    (
+      export LC_ALL=C
+      v=$(paste -sd, - <<< "$HIST_JSONL") || exit
+      printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+    ) || exit 13
     printf "') GROUP BY json_extract(value,'\$.id')) ORDER BY json_extract(value,'\$.at'), k;\n"
   else
     printf "FROM json_each('"
-    printf '%s' "${_arr//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+    (
+      export LC_ALL=C
+      v=$(paste -sd, - <<< "$HIST_JSONL") || exit
+      printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+    ) || exit 13
     printf "');\n"
   fi
 } > "$_agmsg_rows_sql"
@@ -156,46 +166,40 @@ fi
 # marks the recipient unknown rather than leaving its messages looking read; the
 # server-backed lookup that will replace this keeps the same contract: it prints the
 # recipient's unread ids and returns non-zero when the answer is not known.
-_history_unread_jsonl() {
+_history_unread_ids() {
   # Test seam, like inbox.sh's mark barrier: make one recipient's lookup fail.
   if [ -n "${AGMSG_TEST_UNREAD_LOOKUP_FAIL:-}" ] && [ "${AGMSG_TEST_UNREAD_LOOKUP_FAIL}" = "$2" ]; then return 1; fi
-  storage_list_unread "$1" "$2"
+  if declare -F storage_list_unread_ids >/dev/null; then
+    storage_list_unread_ids "$1" "$2"
+  else
+    # JSONL keeps its existing unread lookup. Send SQL through stdin so a
+    # backlog is never passed as a process argument.
+    local unread
+    unread=$(storage_list_unread "$1" "$2") || return
+    [ -n "$unread" ] || return 0
+    local sql rc=0
+    sql=$(mktemp "${TMPDIR:-/tmp}/agmsg-history-unread.XXXXXX") || return
+    {
+      printf "SELECT json_extract(value,'\$.id') FROM json_each('"
+      (
+        export LC_ALL=C
+        v=$(paste -sd, - <<< "$unread") || exit
+        printf '[%s]' "${v//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
+      ) && printf "');\n"
+    } > "$sql" && agmsg_sqlite -batch ':memory:' < "$sql" || rc=$?
+    rm -f "$sql"
+    return "$rc"
+  fi
 }
 
 UNREAD_IDS=""
 UNKNOWN_RECIPIENTS=""
 while IFS= read -r r; do
   [ -n "$r" ] || continue
-  if ! u=$(_history_unread_jsonl "$TEAM" "$r"); then
+  if ! ids=$(_history_unread_ids "$TEAM" "$r"); then
     UNKNOWN_RECIPIENTS+="$r"$'\n'
     continue
   fi
-  [ -n "$u" ] || continue
-  uarr="[$(printf '%s' "$u" | LC_ALL=C paste -sd, -)]"
-  # #777: a recipient's unread backlog grows independently of the display limit, so
-  # interpolating it into one argv element eventually exceeds the ceiling on a SINGLE
-  # argument -- on Linux `MAX_ARG_STRLEN`, 131,072 bytes. Measured: the failing
-  # statement for a 2,079-message team was 125,945 bytes, which is nowhere near
-  # `ARG_MAX` (2,097,152 here) because ARG_MAX bounds argv plus environment in total,
-  # not any one element of it. The distinction decides the repair: splitting one long
-  # statement into several shorter arguments satisfies MAX_ARG_STRLEN and leaves
-  # ARG_MAX untouched, and a reader who has the wrong limit in mind reaches for the
-  # wrong fix. Note also that MAX_ARG_STRLEN is a kernel constant with no getconf key,
-  # so the limit that bites is the one the tools cannot show you.
-  #
-  # Pass the statement on stdin instead, mirroring drivers/storage/sqlite-sync.sh:1082.
-  # printf is a bash builtin, so feeding it a large value does not exec at all and can
-  # hit neither ceiling.
-  _agmsg_unread_sql=$(mktemp "${TMPDIR:-/tmp}/agmsg-history-unread.XXXXXX") || continue
-  trap 'rm -f "$_agmsg_unread_sql"' EXIT HUP INT TERM
-  {
-    printf "SELECT json_extract(value,'\$.id') FROM json_each('"
-    printf '%s' "${uarr//$_AGMSG_SQ/$_AGMSG_SQ$_AGMSG_SQ}"
-    printf "');\n"
-  } > "$_agmsg_unread_sql"
-  ids=$(agmsg_sqlite -batch ':memory:' < "$_agmsg_unread_sql")
-  rm -f "$_agmsg_unread_sql"
-  trap - EXIT HUP INT TERM
   UNREAD_IDS+="$ids"$'\n'
 done <<< "$RECIPIENTS"
 
@@ -203,7 +207,7 @@ while IFS=$'\x1f' read -r from to body ts id; do
   [ -n "$ts$from$to$body" ] || continue
   # Builtin match, not another grep per row: the listing already spawns one.
   if [ -n "$_history_refresh_failed" ] || [[ $'\n'"$UNKNOWN_RECIPIENTS" == *$'\n'"$to"$'\n'* ]]; then status='?'; _history_unknown=1
-  elif printf '%s\n' "$UNREAD_IDS" | grep -Fxq "$id"; then status='●'; else status='○'; fi
+  elif [[ $'\n'"$UNREAD_IDS" == *$'\n'"$id"$'\n'* ]]; then status='●'; else status='○'; fi
   # A body's line breaks arrive as \x1e (one row per message); show them as
   # line breaks, indented under the header (#1780).
   echo "  $status [$ts] $from → $to: ${body//$'\x1e'/$'\n'      }"
