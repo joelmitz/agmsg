@@ -1,0 +1,144 @@
+name: pr113-wal-tar-test
+
+on:
+  push:
+    branches:
+      - experiment/pr113-rollout-rehearsal
+
+permissions:
+  contents: read
+
+env:
+  OLD_SHA: 260657b918b45b808748cca30edf722795794dc0
+  WINDOWS_SQLITE_VERSION: "3.53.4"
+  WINDOWS_SQLITE_YEAR: "2026"
+  WINDOWS_SQLITE_BUILD: "3530400"
+  WINDOWS_SQLITE_SHA256: "f46ee2475de4cbe287e6e5f7d43c838796b14e7379cd216bdbb28d391429f9fc"
+
+jobs:
+  wal-tar-backup-restore:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout old
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          git clone --depth 1 https://github.com/joelmitz/agmsg.git "$RUNNER_TEMP/src/repo"
+          git -C "$RUNNER_TEMP/src/repo" fetch --depth 1 origin "$OLD_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/old" "$OLD_SHA"
+
+      - name: Install sqlite3
+        shell: pwsh
+        run: |
+          $url = "https://www.sqlite.org/$env:WINDOWS_SQLITE_YEAR/sqlite-tools-win-x64-$env:WINDOWS_SQLITE_BUILD.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "sqlite.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:WINDOWS_SQLITE_SHA256) { throw "sqlite sha256 mismatch: $actual" }
+          $dest = Join-Path $env:RUNNER_TEMP "sqlite"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+
+      - name: Verify tar backup and restore with uncheckpointed WAL rows
+        run: |
+          set -euo pipefail
+          FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/rehwal.XXXXXX")"
+          BK="$FAKE_HOME/backup"
+          mkdir -p "$BK"
+          SK="$FAKE_HOME/.agents/skills/agmsg"
+          ST="$FAKE_HOME/.agmsg/agmsg"
+          export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME/bin"
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
+          if [ -L "$SK/run" ]; then
+            for p in run db teams ext-tools .trash; do
+              MSYS_NO_PATHCONV=1 cmd.exe /c rmdir "$(cygpath -w "$SK/$p")" 2>/dev/null || command rm -f "$SK/$p"
+              command mv "$ST/$p" "$SK/$p"
+            done
+          fi
+          bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/send.sh" demo alice bob 'base message before WAL'
+          DB="$SK/db/messages.db"
+          sqlite3 "$DB" "PRAGMA journal_mode=WAL;"
+          # Keep an open reader snapshot so newly committed rows stay in messages.db-wal
+          python3 - "$DB" "$BK" <<'PY'
+          import os, shutil, sqlite3, subprocess, sys
+          db_path, bk_dir = sys.argv[1], sys.argv[2]
+          reader = sqlite3.connect(db_path)
+          reader.execute("BEGIN")
+          reader.execute("SELECT count(*) FROM events").fetchone()
+
+          w = sqlite3.connect(db_path)
+          for i in range(1, 51):
+              mid = f"walonly-{i:04d}"
+              body = f"WAL限定ダミー {i:04d} 日本語メッセージ"
+              at = "2026-12-29T17:20:00Z"
+              w.execute("INSERT INTO messages(team,from_agent,to_agent,body,created_at) VALUES('demo','alice','bob',?,?)", (body, at))
+              lid = w.execute("SELECT last_insert_rowid()").fetchone()[0]
+              w.execute("INSERT INTO events(type,id,team,from_agent,to_agent,body,at,legacy_id) VALUES('message_sent',?,'demo','alice','bob',?,?,?)", (mid, body, at, lid))
+              if i <= 35:
+                  w.execute("INSERT INTO events(type,id,team,agent,msg_id,at) VALUES('message_read',?,'demo','bob',?,?)", (f"wread-{i:04d}", mid, at))
+          w.execute("INSERT OR REPLACE INTO read_cursors(team,agent,local_position) VALUES('demo','bob',35)")
+          w.commit()
+
+          wal_path = db_path + "-wal"
+          wal_size = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+          print(f"WAL_EXISTS={os.path.exists(wal_path)} WAL_SIZE={wal_size}")
+          if wal_size <= 0:
+              sys.exit("WAL file is empty or missing")
+
+          # Prove raw main DB alone is missing the WAL-only rows
+          raw_copy = os.path.join(bk_dir, "raw-only.db")
+          shutil.copy2(db_path, raw_copy)
+          raw_conn = sqlite3.connect(raw_copy)
+          raw_wal_cnt = raw_conn.execute("SELECT count(*) FROM events WHERE id LIKE 'walonly-%'").fetchone()[0]
+          raw_conn.close()
+          print(f"RAW_MAIN_DB_WALONLY_COUNT={raw_wal_cnt}")
+          if raw_wal_cnt != 0:
+              sys.exit(f"Expected 0 walonly rows in raw main DB, got {raw_wal_cnt}")
+
+          # Take folder tars WHILE uncheckpointed WAL is present
+          sk_dir = os.path.dirname(os.path.dirname(db_path))
+          for part in ("db", "teams", "run"):
+              subprocess.check_call(["tar", "czf", os.path.join(bk_dir, f"{part}-before.tar.gz"), "-C", sk_dir, part])
+          w.close()
+          reader.close()
+          PY
+          # Verify db-before.tar.gz actually contains db/messages.db-wal
+          echo "=== DB TAR CONTENTS ==="
+          tar tzf "$BK/db-before.tar.gz"
+          if ! tar tzf "$BK/db-before.tar.gz" | grep -q 'db/messages\.db-wal$'; then
+            echo "TAR_MISSING_WAL=true"; exit 1
+          fi
+          echo "TAR_CONTAINS_WAL=true"
+
+          orig_count="$(bash "$SK/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          orig_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          orig_cur="$(sqlite3 "$DB" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
+          orig_unread="$(sqlite3 "$DB" "SELECT count(*) FROM events s WHERE s.type='message_sent' AND s.team='demo' AND s.to_agent='bob' AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='message_read' AND r.team=s.team AND r.agent='bob' AND r.msg_id=s.id);")"
+
+          # Restore ONLY from tars into a fresh skill dir
+          REST="$FAKE_HOME/restored/.agents/skills/agmsg"
+          mkdir -p "$REST"
+          cp -r "$SK/scripts" "$REST/"
+          tar xzf "$BK/db-before.tar.gz" -C "$REST"
+          tar xzf "$BK/teams-before.tar.gz" -C "$REST"
+          tar xzf "$BK/run-before.tar.gz" -C "$REST"
+
+          rest_count="$(HOME="$FAKE_HOME/restored" bash "$REST/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          rest_hash="$(HOME="$FAKE_HOME/restored" bash "$REST/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          rest_cur="$(sqlite3 "$REST/db/messages.db" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
+          rest_unread="$(sqlite3 "$REST/db/messages.db" "SELECT count(*) FROM events s WHERE s.type='message_sent' AND s.team='demo' AND s.to_agent='bob' AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='message_read' AND r.team=s.team AND r.agent='bob' AND r.msg_id=s.id);")"
+          rest_walonly="$(sqlite3 "$REST/db/messages.db" "SELECT count(*) FROM events WHERE id LIKE 'walonly-%';")"
+          rest_int="$(sqlite3 "$REST/db/messages.db" "PRAGMA integrity_check;")"
+          printf 'ORIG count=%s hash=%s cur=%s unread=%s\nREST count=%s hash=%s cur=%s unread=%s walonly=%s integrity=%s\n' \
+            "$orig_count" "$orig_hash" "$orig_cur" "$orig_unread" \
+            "$rest_count" "$rest_hash" "$rest_cur" "$rest_unread" "$rest_walonly" "$rest_int"
+          if [ "$orig_count" != "$rest_count" ] || [ "$orig_hash" != "$rest_hash" ] || [ "$orig_cur" != "$rest_cur" ] || [ "$orig_unread" != "$rest_unread" ] || [ "$rest_walonly" != 50 ] || [ "$rest_int" != ok ]; then
+            echo "WAL_TAR_RESTORE_MATCH=false"; exit 1
+          fi
+          echo "WAL_TAR_RESTORE_MATCH=true"
+          rm -rf "$FAKE_HOME"
