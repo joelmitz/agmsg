@@ -56,6 +56,39 @@ demote() {
   command rm -f "$SK/.agmsg" && : > "$SK/.agmsg"
 }
 
+@test "_agmsg_state_link_matches rejects a link to a different directory and _agmsg_state_publish preserves foreign inner link" {
+  . "$REPO_ROOT/scripts/lib/state-root.sh"
+  mkdir -p "$BATS_TEST_TMPDIR/dest" "$BATS_TEST_TMPDIR/other" "$BATS_TEST_TMPDIR/src"
+  # Pick symlink or junction so the test creates a real link on Windows Git Bash too.
+  AGMSG_STATE_LINK_KIND=symlink
+  _agmsg_state_directory_link "$BATS_TEST_TMPDIR/foreign-link" "$BATS_TEST_TMPDIR/other" || true
+  if ! [ -L "$BATS_TEST_TMPDIR/foreign-link" ]; then
+    _agmsg_state_probe_unlink "$BATS_TEST_TMPDIR/foreign-link"
+    AGMSG_STATE_LINK_KIND=junction
+    _agmsg_state_directory_link "$BATS_TEST_TMPDIR/foreign-link" "$BATS_TEST_TMPDIR/other"
+  fi
+  [ -L "$BATS_TEST_TMPDIR/foreign-link" ]
+  run _agmsg_state_link_matches "$BATS_TEST_TMPDIR/foreign-link" "$BATS_TEST_TMPDIR/dest"
+  [ "$status" -ne 0 ]
+  # A plain directory copy with the same name must also be rejected.
+  mkdir -p "$BATS_TEST_TMPDIR/copy-dir"
+  run _agmsg_state_link_matches "$BATS_TEST_TMPDIR/copy-dir" "$BATS_TEST_TMPDIR/dest"
+  [ "$status" -ne 0 ]
+  # _agmsg_state_publish must NOT delete $inner when it points elsewhere.
+  # Pre-create $dest/src so _agmsg_state_fold cannot move $src/src away,
+  # forcing execution into the inner-link cleanup check.
+  mkdir -p "$BATS_TEST_TMPDIR/dest/src"
+  _agmsg_state_directory_link "$BATS_TEST_TMPDIR/src/src" "$BATS_TEST_TMPDIR/other"
+  [ -L "$BATS_TEST_TMPDIR/src/src" ]
+  run _agmsg_state_publish "$BATS_TEST_TMPDIR/src" "$BATS_TEST_TMPDIR/dest"
+  [ "$status" -ne 0 ]
+  [ -L "$BATS_TEST_TMPDIR/src/src" ]
+  [ "$BATS_TEST_TMPDIR/src/src" -ef "$BATS_TEST_TMPDIR/other" ]
+  # Clean up links before Bats removes BATS_TEST_TMPDIR.
+  _agmsg_state_probe_unlink "$BATS_TEST_TMPDIR/src/src"
+  _agmsg_state_probe_unlink "$BATS_TEST_TMPDIR/foreign-link"
+}
+
 @test "failed preflight removes only its newly created empty state root" {
   mkdir -p "$SK"
   run bash -c '
@@ -157,7 +190,7 @@ demote() {
   run inst --update
   [ "$status" -eq 0 ]
   grep -qF -- "moving the state of 'agmsg'" <<<"$output"
-  [ -L "$SK/teams" ] && [ "$(readlink "$SK/teams")" = "$ST/teams" ]
+  [ -L "$SK/teams" ] && [ "$SK/teams" -ef "$ST/teams" ]
   [ "$(cat "$ST/teams/t1/config.json")" = cfg ]
   [ "$(cat "$SK/db/marker")" = row ]
   [ "$(sqlite3 "$SK/db/migration.db" 'SELECT COUNT(*) FROM messages;')" = 2 ]
@@ -187,7 +220,7 @@ demote() {
   sqlite3 "$SK/db/migration.db" 'CREATE TABLE messages (id INTEGER PRIMARY KEY); INSERT INTO messages VALUES (1), (2);'
   run inst --update
   [ "$status" -eq 0 ]
-  [ "$(readlink "$SK/teams")" = "$ST/teams" ]
+  [ -L "$SK/teams" ] && [ "$SK/teams" -ef "$ST/teams" ]
   [ "$(cat "$SK/teams/marker")" = kept ]
   [ "$(sqlite3 "$SK/db/migration.db" 'SELECT COUNT(*) FROM messages;')" = 2 ]
 }

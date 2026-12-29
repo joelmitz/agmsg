@@ -88,7 +88,11 @@ _agmsg_state_directory_link() {   # <link> <target>
 }
 
 _agmsg_state_link_matches() {   # <link> <target>
-  [ -L "$1" ] && [ "$(readlink "$1" 2>/dev/null)" = "$2" ]
+  [ -L "$1" ] || return 1
+  if [ "$(readlink "$1" 2>/dev/null)" = "$2" ]; then
+    return 0
+  fi
+  [ "$1" -ef "$2" ]
 }
 
 _agmsg_state_probe_unlink() {
@@ -187,11 +191,11 @@ _agmsg_state_publish() {   # <src> <dest>
   if [ ! -e "$src" ] && [ ! -L "$src" ]; then _agmsg_state_directory_link "$src" "$dest"; fi
   if [ -d "$src" ] && [ ! -L "$src" ]; then
     inner="$src/${src##*/}"
-    if [ -L "$inner" ] && [ "$(readlink "$inner")" = "$dest" ]; then command rm -f "$inner"; fi
+    if _agmsg_state_link_matches "$inner" "$dest"; then command rm -f "$inner"; fi
     _agmsg_state_fold "$src" "$dest"
     if [ ! -e "$src" ] && [ ! -L "$src" ]; then _agmsg_state_directory_link "$src" "$dest"; fi
   fi
-  [ "$(readlink "$src" 2>/dev/null)" = "$dest" ]
+  _agmsg_state_link_matches "$src" "$dest"
 }
 
 # Moves each part to the state root and links it back. Safe to re-run at any
@@ -203,7 +207,7 @@ agmsg_state_link() {   # <skill dir> <state root>
     src="$skill/$part"; dest="$root/$part"
     if [ -L "$src" ]; then
       target="$(readlink "$src")"
-      if [ "$target" != "$dest" ]; then
+      if ! _agmsg_state_link_matches "$src" "$dest"; then
         echo "agmsg: $src is a link to $target; left as it is" >&2
       fi
       mkdir -p "$dest" 2>/dev/null || true

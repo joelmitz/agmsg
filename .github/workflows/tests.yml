@@ -1255,7 +1255,7 @@ jobs:
             target: tests/test_install.bats
             sqlite: true
           - leg: state migration
-            filter: "old layout is moved|update twice moves|interrupted after moving"
+            filter: "old layout is moved|update twice moves|interrupted after moving|_agmsg_state_link_matches rejects"
             target: tests/test_state_root.bats
             sqlite: true
           # The Windows runtime path, which nothing here covered until #567: a
@@ -1450,13 +1450,6 @@ jobs:
       - name: Run tests
         if: steps.leg.outputs.run == 'true'
         run: |
-          if [ "${{ matrix.leg }}" = "state migration" ]; then
-            # On Windows runners /tmp mounts an 8.3 short path (RUNNER~1),
-            # while junction readlink returns the long path, so the literal
-            # target check in state-root.sh rejects it. Keep TMPDIR on the
-            # long drive path here (upstream fix tracked separately).
-            export TMPDIR="$(cygpath -u "$RUNNER_TEMP")"
-          fi
           # matrix.target may name multiple files (space-separated) — leave it
           # unquoted so the shell word-splits it into separate bats path args.
           # It's a fixed value from the matrix above, not external input.
