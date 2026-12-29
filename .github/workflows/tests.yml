@@ -1450,6 +1450,11 @@ jobs:
       - name: Run tests
         if: steps.leg.outputs.run == 'true'
         run: |
+          if [ "${{ matrix.leg }}" = "state migration" ]; then
+            # Keep junction targets and readlink on the same Git Bash path
+            # spelling. The /tmp mount can name the same path two ways.
+            export TMPDIR="$(cygpath -u "$RUNNER_TEMP")"
+          fi
           # matrix.target may name multiple files (space-separated) — leave it
           # unquoted so the shell word-splits it into separate bats path args.
           # It's a fixed value from the matrix above, not external input.
