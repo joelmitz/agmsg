@@ -1451,46 +1451,9 @@ jobs:
         if: steps.leg.outputs.run == 'true'
         run: |
           if [ "${{ matrix.leg }}" = "state migration" ]; then
-            echo "=== DIAG: env ==="
-            printf 'TMPDIR=%s\nTEMP=%s\nTMP=%s\nRUNNER_TEMP=%s\nHOME=%s\nMSYS=%s\n' \
-              "${TMPDIR-<unset>}" "${TEMP-<unset>}" "${TMP-<unset>}" "${RUNNER_TEMP-<unset>}" "${HOME-<unset>}" "${MSYS-<unset>}"
-            echo "=== DIAG: mount ==="
-            mount
-            echo "=== DIAG: /tmp probe ==="
-            diag_probe="$(mktemp -d "${TMPDIR:-/tmp}/agmsg-diag.XXXXXX")"
-            mkdir "$diag_probe/target"
-            printf 'probe=%s\nexpected_target=%s\n' "$diag_probe" "$diag_probe/target"
-            diag_link_w="$(cygpath -w "$diag_probe/link")"
-            diag_target_w="$(cygpath -w "$diag_probe/target")"
-            printf 'cygpath_w_link=%s\ncygpath_w_target=%s\n' "$diag_link_w" "$diag_target_w"
-            ln_rc=0
-            ln -s "$diag_probe/target" "$diag_probe/link" || ln_rc=$?
-            printf 'ln_rc=%s\n' "$ln_rc"
-            if [ -L "$diag_probe/link" ]; then echo "ln_test_L=true"; else echo "ln_test_L=false"; fi
-            ln_rl_rc=0
-            ln_rl="$(readlink "$diag_probe/link" 2>&1)" || ln_rl_rc=$?
-            printf 'ln_readlink_rc=%s ln_readlink=%s\n' "$ln_rl_rc" "$ln_rl"
-            if [ -L "$diag_probe/link" ]; then command rm -f "$diag_probe/link"; else rmdir "$diag_probe/link" 2>/dev/null || true; fi
-            ps_rc=0
-            ps_out="$(AGMSG_JUNCTION_LINK="$diag_link_w" AGMSG_JUNCTION_TARGET="$diag_target_w" \
-              powershell.exe -NoProfile -NonInteractive -Command \
-              'try { $item = New-Item -ItemType Junction -Path $env:AGMSG_JUNCTION_LINK -Target $env:AGMSG_JUNCTION_TARGET -ErrorAction Stop; Write-Output ("CREATED LinkType=" + $item.LinkType + " Target=" + ($item.Target -join ";")) } catch { Write-Output ("ERROR " + $_.Exception.ToString()); exit 1 }' 2>&1)" || ps_rc=$?
-            printf 'ps_rc=%s\nps_out=%s\n' "$ps_rc" "$ps_out"
-            if [ -L "$diag_probe/link" ]; then echo "junc_test_L=true"; else echo "junc_test_L=false"; fi
-            j_rl_rc=0
-            j_rl="$(readlink "$diag_probe/link" 2>&1)" || j_rl_rc=$?
-            printf 'junc_readlink_rc=%s junc_readlink=%s\n' "$j_rl_rc" "$j_rl"
-            if [ "$j_rl" = "$diag_probe/target" ]; then echo "junc_match=true"; else echo "junc_match=false"; fi
-            ps_info="$(AGMSG_JUNCTION_LINK="$diag_link_w" \
-              powershell.exe -NoProfile -NonInteractive -Command \
-              '$i = Get-Item -LiteralPath $env:AGMSG_JUNCTION_LINK -Force; Write-Output ("LinkType=" + $i.LinkType + " Target=" + ($i.Target -join ";") + " FullName=" + $i.FullName)' 2>&1 || true)"
-            printf 'ps_info=%s\n' "$ps_info"
-            echo "=== DIAG: cygpath -u RUNNER_TEMP ==="
-            cygpath -u "$RUNNER_TEMP"
-            if [ -L "$diag_probe/link" ]; then command rm -f "$diag_probe/link"; else rmdir "$diag_probe/link" 2>/dev/null || true; fi
-            rmdir "$diag_probe/target" 2>/dev/null || true
-            rmdir "$diag_probe" 2>/dev/null || true
-            echo "=== DIAG: end ==="
+            # Keep junction targets and readlink on the same Git Bash path
+            # spelling. The /tmp mount can name the same path two ways.
+            export TMPDIR="$(cygpath -u "$RUNNER_TEMP")"
           fi
           # matrix.target may name multiple files (space-separated) — leave it
           # unquoted so the shell word-splits it into separate bats path args.
