@@ -152,7 +152,7 @@ _leg() {
   grep -Fq '|windows runtime (#567)|' <<<"$idle"
   grep -Fq '|driver input (#817)|' <<<"$idle"
   _detect docs/x.md
-  [ "$(_out windows_idle_legs)" = '|install helpers|windows runtime (#567)|codex hook wrapper (#1015)|driver input (#817)|' ]
+  [ "$(_out windows_idle_legs)" = '|install helpers|windows runtime (#567)|codex hook wrapper (#1015)|driver input (#817)|state migration|' ]
 }
 
 @test "ci-skill-set: the detect step's leg list matches the bats-windows matrix" {

@@ -180,13 +180,17 @@ truncated=0
 entries_teams_dir="$TEAMS_DIR"
 python_work_file="$work_file"
 python_variants_file="$variants_file"
-if command -v cygpath >/dev/null 2>&1; then
-  native_paths="$(cygpath -m "$TEAMS_DIR" "$work_file" "$variants_file")"
-  {
-    IFS= read -r entries_teams_dir
-    IFS= read -r python_work_file
-    IFS= read -r python_variants_file
-  } <<< "$native_paths"
+if command -v cygpath >/dev/null 2>&1 &&
+   native_paths="$(cygpath -m "$TEAMS_DIR" "$work_file" "$variants_file" 2>/dev/null)" &&
+   {
+     IFS= read -r native_teams_dir &&
+     IFS= read -r native_work_file &&
+     IFS= read -r native_variants_file
+   } <<< "$native_paths" &&
+   [ -n "$native_teams_dir" ] && [ -n "$native_work_file" ] && [ -n "$native_variants_file" ]; then
+  entries_teams_dir="$native_teams_dir"
+  python_work_file="$native_work_file"
+  python_variants_file="$native_variants_file"
 fi
 if [ -d "$TEAMS_DIR" ]; then
   count=0

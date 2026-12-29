@@ -153,12 +153,14 @@ demote() {
   mkdir -p "$SK/teams/t1" "$SK/db/teams"
   echo cfg > "$SK/teams/t1/config.json"
   echo row > "$SK/db/marker"
+  sqlite3 "$SK/db/migration.db" 'CREATE TABLE messages (id INTEGER PRIMARY KEY); INSERT INTO messages VALUES (1), (2);'
   run inst --update
   [ "$status" -eq 0 ]
   grep -qF -- "moving the state of 'agmsg'" <<<"$output"
   [ -L "$SK/teams" ] && [ "$(readlink "$SK/teams")" = "$ST/teams" ]
   [ "$(cat "$ST/teams/t1/config.json")" = cfg ]
   [ "$(cat "$SK/db/marker")" = row ]
+  [ "$(sqlite3 "$SK/db/migration.db" 'SELECT COUNT(*) FROM messages;')" = 2 ]
   echo new > "$SK/run/probe"
   [ -f "$ST/run/probe" ]
   [ ! -e "$SK/run/install.db.real" ]
@@ -167,11 +169,13 @@ demote() {
 @test "--update twice moves nothing the second time" {
   inst
   demote
+  sqlite3 "$SK/db/migration.db" 'CREATE TABLE messages (id INTEGER PRIMARY KEY); INSERT INTO messages VALUES (1);'
   run inst --update
   [ "$status" -eq 0 ]
   run inst --update
   [ "$status" -eq 0 ]
   refute grep -qF -- "moving the state" <<<"$output"
+  [ "$(sqlite3 "$SK/db/migration.db" 'SELECT COUNT(*) FROM messages;')" = 1 ]
 }
 
 @test "an update interrupted after moving a directory (no link) finishes on the next run" {
@@ -180,10 +184,12 @@ demote() {
   mkdir -p "$ST"
   command mv "$SK/teams" "$ST/teams"
   echo kept > "$ST/teams/marker"
+  sqlite3 "$SK/db/migration.db" 'CREATE TABLE messages (id INTEGER PRIMARY KEY); INSERT INTO messages VALUES (1), (2);'
   run inst --update
   [ "$status" -eq 0 ]
   [ "$(readlink "$SK/teams")" = "$ST/teams" ]
   [ "$(cat "$SK/teams/marker")" = kept ]
+  [ "$(sqlite3 "$SK/db/migration.db" 'SELECT COUNT(*) FROM messages;')" = 2 ]
 }
 
 @test "when both copies hold data nothing is moved, the refusal names the install and the reason, and the update still succeeds" {

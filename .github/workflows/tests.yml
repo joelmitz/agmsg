@@ -582,7 +582,8 @@ jobs:
           windows_legs='install helpers=tests/test_install.bats
           windows runtime (#567)=tests/test_codex_monitor.bats tests/test_codex_bridge_launcher.bats
           codex hook wrapper (#1015)=tests/test_delivery.bats
-          driver input (#817)=tests/test_remote_sync_driver_input.bats'
+          driver input (#817)=tests/test_remote_sync_driver_input.bats
+          state migration=tests/test_state_root.bats'
           idle="|"
           while IFS='=' read -r leg targets; do
             leg="${leg#"${leg%%[![:space:]]*}"}"
@@ -1252,6 +1253,10 @@ jobs:
           - leg: install helpers
             filter: "[Ww]indows"
             target: tests/test_install.bats
+            sqlite: true
+          - leg: state migration
+            filter: "old layout is moved|update twice moves|interrupted after moving"
+            target: tests/test_state_root.bats
             sqlite: true
           # The Windows runtime path, which nothing here covered until #567: a
           # change to how liveness is decided on Windows shipped through a CI

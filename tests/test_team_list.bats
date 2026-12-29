@@ -344,10 +344,13 @@ SH
   cat > "$shim/cygpath" <<SH
 #!/usr/bin/env bash
 [ "\$1" = -m ] || exit 1
-case "\$2" in
-  "$teams_real"|"$teams_real"/*) printf '%s\n' "$alias\${2#"$teams_real"}" ;;
-  *) printf '%s\n' "\$2" ;;
-esac
+shift
+for path in "\$@"; do
+  case "\$path" in
+    "$teams_real"|"$teams_real"/*) printf '%s\n' "$alias\${path#"$teams_real"}" ;;
+    *) printf '%s\n' "\$path" ;;
+  esac
+done
 SH
   cat > "$shim/python3" <<SH
 #!/usr/bin/env bash
