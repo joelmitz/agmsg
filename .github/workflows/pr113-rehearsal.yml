@@ -222,7 +222,7 @@ jobs:
           before_hash="$(bash "$SK2/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
           before_cur="$(sqlite3 "$SK2/db/messages.db" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
 
-          python3 - "$SK2/db/messages.db" "$FAKE_HOME2/lock_ready" "$FAKE_HOME2/lock_release" <<'PY' &
+          cat > "$FAKE_HOME2/hold_lock.py" <<'PY'
           import os, sqlite3, sys, time
           db_path, ready, rel = sys.argv[1], sys.argv[2], sys.argv[3]
           c = sqlite3.connect(db_path)
@@ -236,6 +236,7 @@ jobs:
           c.rollback()
           c.close()
           PY
+          python3 "$FAKE_HOME2/hold_lock.py" "$SK2/db/messages.db" "$FAKE_HOME2/lock_ready" "$FAKE_HOME2/lock_release" &
           wpid=$!
           for _ in range(60):
             if [ -f "$FAKE_HOME2/lock_ready" ]; then break; fi
@@ -372,7 +373,7 @@ jobs:
           # Restore ONLY from those tars into a fresh skill directory
           REST="$FAKE_HOME/restored/.agents/skills/agmsg"
           mkdir -p "$REST"
-          cp -r "$SK/scripts" "$SK/templates" "$REST/"
+          cp -r "$SK/scripts" "$REST/"
           tar xzf "$BK/db-before.tar.gz" -C "$REST"
           tar xzf "$BK/teams-before.tar.gz" -C "$REST"
           tar xzf "$BK/run-before.tar.gz" -C "$REST"
