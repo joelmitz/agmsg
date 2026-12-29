@@ -1,0 +1,442 @@
+name: pr113-rehearsal
+
+on:
+  push:
+    branches:
+      - experiment/pr113-rollout-rehearsal
+
+permissions:
+  contents: read
+
+env:
+  OLD_SHA: 260657b918b45b808748cca30edf722795794dc0
+  NEW_SHA: 33de7d10e8ef76dd2b6b7c48037999227525914c
+  WINDOWS_SQLITE_VERSION: "3.53.4"
+  WINDOWS_SQLITE_YEAR: "2026"
+  WINDOWS_SQLITE_BUILD: "3530400"
+  WINDOWS_SQLITE_SHA256: "f46ee2475de4cbe287e6e5f7d43c838796b14e7379cd216bdbb28d391429f9fc"
+
+jobs:
+  job1-migrate-and-hash:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout old and new
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          git clone --depth 1 https://github.com/joelmitz/agmsg.git "$RUNNER_TEMP/src/repo"
+          git -C "$RUNNER_TEMP/src/repo" fetch --depth 1 origin "$OLD_SHA" "$NEW_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/old" "$OLD_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/new" "$NEW_SHA"
+
+      - name: Install sqlite3
+        shell: pwsh
+        run: |
+          $url = "https://www.sqlite.org/$env:WINDOWS_SQLITE_YEAR/sqlite-tools-win-x64-$env:WINDOWS_SQLITE_BUILD.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "sqlite.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:WINDOWS_SQLITE_SHA256) { throw "sqlite sha256 mismatch: $actual" }
+          $dest = Join-Path $env:RUNNER_TEMP "sqlite"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+
+      - name: Run migration with 3000+ Japanese dummy messages and verify hashes
+        run: |
+          set -euo pipefail
+          FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/reh1.XXXXXX")"
+          SK="$FAKE_HOME/.agents/skills/agmsg"
+          ST="$FAKE_HOME/.agmsg/agmsg"
+          BIN="$FAKE_HOME/bin"
+          export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$BIN"
+
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
+          # Demote fresh install to legacy in-place layout if already linked
+          if [ -L "$SK/run" ]; then
+            for p in run db teams ext-tools .trash; do
+              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              command mv "$ST/$p" "$SK/$p"
+            done
+            command rm -f "$ST/.owner"
+            rmdir "$ST" 2>/dev/null || true
+          fi
+          echo "=== BEFORE STATE ==="
+          ls -ld "$SK/run" "$SK/db" "$SK/teams" "$SK/ext-tools" "$SK/.trash"
+
+          bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/send.sh" demo alice bob '日本語テストの初期メッセージです'
+          bash "$SK/scripts/inbox.sh" demo bob --quiet >/dev/null || true
+          # Seed 3000 Japanese dummy messages + leave 20 unread for bob
+          python3 - "$SK/db/messages.db" <<'PY'
+          import sqlite3, sys, uuid
+          db = sqlite3.connect(sys.argv[1])
+          cur = db.cursor()
+          cur.execute("BEGIN")
+          for i in range(1, 3001):
+              mid = f"dummy-{i:05d}-{uuid.uuid4().hex[:8]}"
+              body = f"ダミー履歴メッセージ番号 {i:04d} 日本語テスト検証"
+              at = f"2026-12-29T12:{(i//60)%60:02d}:{i%60:02d}Z"
+              cur.execute("INSERT INTO messages(team,from_agent,to_agent,body,created_at) VALUES(?,?,?,?,?)",
+                          ("demo", "alice", "bob", body, at))
+              lid = cur.lastrowid
+              cur.execute("INSERT INTO events(type,id,team,from_agent,to_agent,body,at,legacy_id) VALUES('message_sent',?,?,?,?,?,?,?)",
+                          (mid, "demo", "alice", "bob", body, at, lid))
+              if i <= 2980:
+                  cur.execute("INSERT INTO events(type,id,team,agent,msg_id,at) VALUES('message_read',?,?,?,?,?)",
+                              (f"read-{i:05d}", "demo", "bob", mid, at))
+          cur.execute("INSERT OR REPLACE INTO read_cursors(team,agent,local_position) VALUES('demo','bob',2980)")
+          db.commit()
+          db.close()
+          PY
+          snap() {
+            local label="$1" db="$2"
+            local exp_count exp_hash cur_hash unread integ
+            exp_count="$(bash "$SK/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+            exp_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+            cur_hash="$(sqlite3 "$db" "SELECT team,agent,local_position FROM read_cursors ORDER BY team,agent;" | sha256sum | cut -d' ' -f1)"
+            unread="$(sqlite3 "$db" "SELECT count(*) FROM events s WHERE s.type='message_sent' AND s.team='demo' AND s.to_agent='bob' AND NOT EXISTS (SELECT 1 FROM events r WHERE r.type='message_read' AND r.team=s.team AND r.agent='bob' AND r.msg_id=s.id);")"
+            integ="$(sqlite3 "$db" "PRAGMA integrity_check;")"
+            printf '%s | count=%s | export_sha256=%s | cursor_sha256=%s | unread=%s | integrity=%s\n' \
+              "$label" "$exp_count" "$exp_hash" "$cur_hash" "$unread" "$integ"
+          }
+          before="$(snap BEFORE "$SK/db/messages.db")"
+          echo "$before"
+
+          echo "=== UPDATE TO NEW ==="
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null
+
+          echo "=== AFTER LINKS ==="
+          source "$SK/scripts/lib/state-root.sh"
+          printf 'state_marker=%s\n' "$(agmsg_state_marker_get "$SK" state)"
+          for p in run db teams ext-tools .trash; do
+            is_l=false; [ -L "$SK/$p" ] && is_l=true
+            is_ef=false; [ "$SK/$p" -ef "$ST/$p" ] && is_ef=true
+            lt="$(AGMSG_P="$(cygpath -w "$SK/$p")" powershell.exe -NoProfile -NonInteractive -Command '(Get-Item -LiteralPath $env:AGMSG_P -Force).LinkType' | tr -d '\r')"
+            printf 'part=%s -L=%s -ef=%s LinkType=%s\n' "$p" "$is_l" "$is_ef" "$lt"
+            [ "$is_l" = true ] && [ "$is_ef" = true ] && [ "$lt" = Junction ]
+          done
+
+          after="$(snap AFTER "$ST/db/messages.db")"
+          echo "$after"
+          b_rest="${before#BEFORE }"
+          a_rest="${after#AFTER }"
+          [ "$b_rest" = "$a_rest" ] && echo "HASH_AND_CURSOR_MATCH=true" || { echo "HASH_AND_CURSOR_MATCH=false"; exit 1; }
+
+          # Safe cleanup: rmdir junctions first, verify target intact
+          for p in run db teams ext-tools .trash; do
+            rmdir "$SK/$p"
+          done
+          [ -f "$ST/db/messages.db" ] && echo "TARGET_INTACT_AFTER_UNLINK=true" || { echo "TARGET_INTACT_AFTER_UNLINK=false"; exit 1; }
+          rm -rf "$FAKE_HOME"
+
+  job2-writer-running:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout old and new
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          git clone --depth 1 https://github.com/joelmitz/agmsg.git "$RUNNER_TEMP/src/repo"
+          git -C "$RUNNER_TEMP/src/repo" fetch --depth 1 origin "$OLD_SHA" "$NEW_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/old" "$OLD_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/new" "$NEW_SHA"
+
+      - name: Install sqlite3
+        shell: pwsh
+        run: |
+          $url = "https://www.sqlite.org/$env:WINDOWS_SQLITE_YEAR/sqlite-tools-win-x64-$env:WINDOWS_SQLITE_BUILD.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "sqlite.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:WINDOWS_SQLITE_SHA256) { throw "sqlite sha256 mismatch: $actual" }
+          $dest = Join-Path $env:RUNNER_TEMP "sqlite"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+
+      - name: Test migration blocked when writers are active
+        run: |
+          set -euo pipefail
+          FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/reh2.XXXXXX")"
+          SK="$FAKE_HOME/.agents/skills/agmsg"
+          ST="$FAKE_HOME/.agmsg/agmsg"
+          export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME/bin"
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
+          if [ -L "$SK/run" ]; then
+            for p in run db teams ext-tools .trash; do
+              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              command mv "$ST/$p" "$SK/$p"
+            done
+            command rm -f "$ST/.owner"
+            rmdir "$ST" 2>/dev/null || true
+          fi
+          bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/send.sh" demo alice alice 'writer test message'
+
+          echo "=== CASE 2A: remote-sync pidfile alive ==="
+          sleep 60 &
+          spid=$!
+          echo "$spid" > "$SK/run/remote-sync-demo.pid"
+          out2a="$(bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 || true)"
+          echo "$out2a" | grep -E "stays in|not moved|running|Update complete|refus" || true
+          source "$SK/scripts/lib/state-root.sh"
+          st2a="$(agmsg_state_marker_get "$SK" state)"
+          is_l2a=false; [ -L "$SK/db" ] && is_l2a=true
+          printf 'CASE2A state=%s db_is_link=%s\n' "$st2a" "$is_l2a"
+          kill "$spid" 2>/dev/null || true
+          wait "$spid" 2>/dev/null || true
+          rm -f "$SK/run/remote-sync-demo.pid"
+
+          echo "=== CASE 2B: separate process holding DB open ==="
+          python3 - "$SK/db/messages.db" <<'PY' &
+          import sqlite3, sys, time
+          c = sqlite3.connect(sys.argv[1])
+          c.execute("BEGIN IMMEDIATE")
+          time.sleep(25)
+          c.rollback()
+          c.close()
+          PY
+          wpid=$!
+          sleep 2
+          out2b="$(bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null 2>&1 || true)"
+          echo "$out2b" | grep -E "stays in|not moved|moving|Update complete|could not|refus|error" || true
+          st2b="$(agmsg_state_marker_get "$SK" state)"
+          is_l2b=false; [ -L "$SK/db" ] && is_l2b=true
+          printf 'CASE2B state=%s db_is_link=%s\n' "$st2b" "$is_l2b"
+          wait "$wpid" 2>/dev/null || true
+          printf 'CASE2B integrity=%s\n' "$(sqlite3 "$SK/db/messages.db" 'PRAGMA integrity_check;')"
+          for p in run db teams ext-tools .trash; do
+            if [ -L "$SK/$p" ]; then rmdir "$SK/$p" 2>/dev/null || true; fi
+          done
+          rm -rf "$FAKE_HOME"
+
+  job3-sqlite-backup-restore:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout old
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          git clone --depth 1 https://github.com/joelmitz/agmsg.git "$RUNNER_TEMP/src/repo"
+          git -C "$RUNNER_TEMP/src/repo" fetch --depth 1 origin "$OLD_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/old" "$OLD_SHA"
+
+      - name: Install sqlite3
+        shell: pwsh
+        run: |
+          $url = "https://www.sqlite.org/$env:WINDOWS_SQLITE_YEAR/sqlite-tools-win-x64-$env:WINDOWS_SQLITE_BUILD.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "sqlite.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:WINDOWS_SQLITE_SHA256) { throw "sqlite sha256 mismatch: $actual" }
+          $dest = Join-Path $env:RUNNER_TEMP "sqlite"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+
+      - name: Verify WAL-inclusive sqlite3 .backup and restore
+        run: |
+          set -euo pipefail
+          FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/reh3.XXXXXX")"
+          SK="$FAKE_HOME/.agents/skills/agmsg"
+          ST="$FAKE_HOME/.agmsg/agmsg"
+          export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME/bin"
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
+          if [ -L "$SK/run" ]; then
+            for p in run db teams ext-tools .trash; do
+              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              command mv "$ST/$p" "$SK/$p"
+            done
+          fi
+          bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
+          DB="$SK/db/messages.db"
+          sqlite3 "$DB" "PRAGMA journal_mode=WAL;"
+          # Keep an open reader so 100 new WAL rows stay in .db-wal
+          python3 - "$DB" <<'PY'
+          import sqlite3, sys, uuid
+          reader = sqlite3.connect(sys.argv[1])
+          reader.execute("BEGIN")
+          reader.execute("SELECT count(*) FROM events").fetchone()
+          w = sqlite3.connect(sys.argv[1])
+          for i in range(1, 3001):
+              mid = f"wal-{i:05d}"
+              body = f"WAL検証ダミー {i:04d} 日本語"
+              at = "2026-12-29T13:00:00Z"
+              w.execute("INSERT INTO messages(team,from_agent,to_agent,body,created_at) VALUES('demo','alice','bob',?,?)", (body, at))
+              lid = w.execute("SELECT last_insert_rowid()").fetchone()[0]
+              w.execute("INSERT INTO events(type,id,team,from_agent,to_agent,body,at,legacy_id) VALUES('message_sent',?,'demo','alice','bob',?,?,?)", (mid, body, at, lid))
+          w.commit()
+          # Copy main db only (bad method) vs sqlite3 .backup (good method)
+          import shutil
+          shutil.copy2(sys.argv[1], sys.argv[1] + ".raw_copy")
+          bk = sqlite3.connect(sys.argv[1] + ".backup")
+          w.backup(bk)
+          bk.close()
+          w.close()
+          reader.close()
+          PY
+          raw_cnt="$(sqlite3 "$DB.raw_copy" "SELECT count(*) FROM events WHERE type='message_sent' AND id LIKE 'wal-%';" 2>/dev/null || echo ERR)"
+          bak_cnt="$(sqlite3 "$DB.backup" "SELECT count(*) FROM events WHERE type='message_sent' AND id LIKE 'wal-%';")"
+          orig_hash="$(sqlite3 "$DB" "SELECT id,body FROM events WHERE type='message_sent' ORDER BY seq;" | sha256sum | cut -d' ' -f1)"
+          bak_hash="$(sqlite3 "$DB.backup" "SELECT id,body FROM events WHERE type='message_sent' ORDER BY seq;" | sha256sum | cut -d' ' -f1)"
+          bak_int="$(sqlite3 "$DB.backup" "PRAGMA integrity_check;")"
+          printf 'WAL_RAW_COPY_COUNT=%s\nWAL_BACKUP_COUNT=%s\nORIG_HASH=%s\nBACKUP_HASH=%s\nBACKUP_INTEGRITY=%s\n' \
+            "$raw_cnt" "$bak_cnt" "$orig_hash" "$bak_hash" "$bak_int"
+          [ "$bak_cnt" = 3000 ] && [ "$orig_hash" = "$bak_hash" ] && [ "$bak_int" = ok ]
+          # Restore solely from backup into fresh path
+          mkdir -p "$FAKE_HOME/restored"
+          cp "$DB.backup" "$FAKE_HOME/restored/messages.db"
+          rest_hash="$(sqlite3 "$FAKE_HOME/restored/messages.db" "SELECT id,body FROM events WHERE type='message_sent' ORDER BY seq;" | sha256sum | cut -d' ' -f1)"
+          [ "$rest_hash" = "$orig_hash" ] && echo "RESTORE_MATCH=true" || { echo "RESTORE_MATCH=false"; exit 1; }
+          rm -rf "$FAKE_HOME"
+
+  job4-rollback-and-old-update:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout old and new
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          git clone --depth 1 https://github.com/joelmitz/agmsg.git "$RUNNER_TEMP/src/repo"
+          git -C "$RUNNER_TEMP/src/repo" fetch --depth 1 origin "$OLD_SHA" "$NEW_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/old" "$OLD_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/new" "$NEW_SHA"
+
+      - name: Install sqlite3
+        shell: pwsh
+        run: |
+          $url = "https://www.sqlite.org/$env:WINDOWS_SQLITE_YEAR/sqlite-tools-win-x64-$env:WINDOWS_SQLITE_BUILD.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "sqlite.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:WINDOWS_SQLITE_SHA256) { throw "sqlite sha256 mismatch: $actual" }
+          $dest = Join-Path $env:RUNNER_TEMP "sqlite"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+
+      - name: Test old update on junction layout and physical rollback
+        run: |
+          set -euo pipefail
+          FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/reh4.XXXXXX")"
+          SK="$FAKE_HOME/.agents/skills/agmsg"
+          ST="$FAKE_HOME/.agmsg/agmsg"
+          export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME/bin"
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
+          if [ -L "$SK/run" ]; then
+            for p in run db teams ext-tools .trash; do
+              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              command mv "$ST/$p" "$SK/$p"
+            done
+            command rm -f "$ST/.owner"
+            rmdir "$ST" 2>/dev/null || true
+          fi
+          bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/send.sh" demo alice bob '戻し検証用の日本語メッセージ'
+          before_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null >/dev/null
+          echo "=== CASE 4A: old install.sh --update on junction layout ==="
+          old_rc=0
+          old_out="$(bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg --update </dev/null 2>&1)" || old_rc=$?
+          printf 'OLD_UPDATE_RC=%s\n' "$old_rc"
+          echo "$old_out" | grep -E "stays in|not moved|moving|Update complete|error|refus" || true
+          for p in run db teams ext-tools .trash; do
+            printf '4A part=%s -L=%s -ef=%s\n' "$p" "$([ -L "$SK/$p" ] && echo true || echo false)" "$([ "$SK/$p" -ef "$ST/$p" ] && echo true || echo false)"
+          done
+          after4a_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          [ "$before_hash" = "$after4a_hash" ] && echo "4A_HASH_MATCH=true" || echo "4A_HASH_MATCH=false"
+
+          echo "=== CASE 4B: physical rollback (unlink junctions, move real dirs back) ==="
+          for p in run db teams ext-tools .trash; do
+            [ -L "$SK/$p" ] && rmdir "$SK/$p"
+            [ -d "$ST/$p" ] || { echo "TARGET_MISSING=$p"; exit 1; }
+            command mv "$ST/$p" "$SK/$p"
+          done
+          echo "TARGET_INTACT_AND_MOVED_BACK=true"
+          command rm -f "$ST/.owner"
+          rmdir "$ST" 2>/dev/null || true
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg --update </dev/null >/dev/null
+          bash "$SK/scripts/send.sh" demo alice bob '戻し後の送信テスト'
+          recv="$(bash "$SK/scripts/inbox.sh" demo bob)"
+          echo "$recv" | grep -qF '戻し後の送信テスト' && echo "4B_OLD_SEND_RECV=true" || { echo "4B_OLD_SEND_RECV=false"; exit 1; }
+          printf '4B_INTEGRITY=%s\n' "$(sqlite3 "$SK/db/messages.db" 'PRAGMA integrity_check;')"
+          rm -rf "$FAKE_HOME"
+
+  job5-interrupted-resume:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout old and new
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          git clone --depth 1 https://github.com/joelmitz/agmsg.git "$RUNNER_TEMP/src/repo"
+          git -C "$RUNNER_TEMP/src/repo" fetch --depth 1 origin "$OLD_SHA" "$NEW_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/old" "$OLD_SHA"
+          git -C "$RUNNER_TEMP/src/repo" worktree add --detach "$RUNNER_TEMP/src/new" "$NEW_SHA"
+
+      - name: Install sqlite3
+        shell: pwsh
+        run: |
+          $url = "https://www.sqlite.org/$env:WINDOWS_SQLITE_YEAR/sqlite-tools-win-x64-$env:WINDOWS_SQLITE_BUILD.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "sqlite.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:WINDOWS_SQLITE_SHA256) { throw "sqlite sha256 mismatch: $actual" }
+          $dest = Join-Path $env:RUNNER_TEMP "sqlite"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+
+      - name: Test interrupted migration resume with history
+        run: |
+          set -euo pipefail
+          FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/reh5.XXXXXX")"
+          SK="$FAKE_HOME/.agents/skills/agmsg"
+          ST="$FAKE_HOME/.agmsg/agmsg"
+          export HOME="$FAKE_HOME" AGMSG_HOME="$FAKE_HOME/.agmsg" AGMSG_BIN_DIR="$FAKE_HOME/bin"
+          bash "$RUNNER_TEMP/src/old/install.sh" --cmd agmsg </dev/null >/dev/null
+          if [ -L "$SK/run" ]; then
+            for p in run db teams ext-tools .trash; do
+              rmdir "$SK/$p" 2>/dev/null || command rm -f "$SK/$p"
+              command mv "$ST/$p" "$SK/$p"
+            done
+            command rm -f "$ST/.owner"
+            rmdir "$ST" 2>/dev/null || true
+          fi
+          bash "$SK/scripts/join.sh" demo alice claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/join.sh" demo bob claude-code "$FAKE_HOME/proj"
+          bash "$SK/scripts/send.sh" demo alice bob '中断復帰テストの日本語メッセージ'
+          before_count="$(bash "$SK/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          before_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          # Simulate interruption after moving teams & db without creating links
+          mkdir -p "$ST"
+          command mv "$SK/teams" "$ST/teams"
+          command mv "$SK/db" "$ST/db"
+          bash "$RUNNER_TEMP/src/new/install.sh" --cmd agmsg --update </dev/null >/dev/null
+          for p in run db teams ext-tools .trash; do
+            [ -L "$SK/$p" ] && [ "$SK/$p" -ef "$ST/$p" ] || { echo "RESUME_FAILED=$p"; exit 1; }
+          done
+          after_count="$(bash "$SK/scripts/export.sh" --team demo | wc -l | tr -d ' ')"
+          after_hash="$(bash "$SK/scripts/export.sh" --team demo | sha256sum | cut -d' ' -f1)"
+          printf 'BEFORE count=%s hash=%s\nAFTER count=%s hash=%s\n' "$before_count" "$before_hash" "$after_count" "$after_hash"
+          [ "$before_count" = "$after_count" ] && [ "$before_hash" = "$after_hash" ] && echo "RESUME_MATCH=true" || { echo "RESUME_MATCH=false"; exit 1; }
+          printf 'RESUME_INTEGRITY=%s\n' "$(sqlite3 "$ST/db/messages.db" 'PRAGMA integrity_check;')"
+          for p in run db teams ext-tools .trash; do
+            rmdir "$SK/$p"
+          done
+          [ -f "$ST/db/messages.db" ] && echo "TARGET_INTACT_AFTER_UNLINK=true" || exit 1
+          rm -rf "$FAKE_HOME"
