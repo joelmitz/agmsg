@@ -2,12 +2,9 @@
 # 同じ commit から入れ直す 1 行。
 #
 # 上流（fujibee/agmsg）と npm から入れたときは記録を作らない。記録が無ければ、読む側は
-# すべて上流と同じ動きをする。fork から入れたときだけ <skill dir>/SOURCE に次の 5 行を書く:
+# すべて上流と同じ動きをする。fork から入れたときだけ <skill dir>/SOURCE に次の 3 行を書く:
 #   repo=<owner>/<name>      github.com の repo
 #   commit=<40 桁の 16 進>   導入した commit
-#   committed=<epoch 秒>     その commit の日時（count を比べられないときだけ新旧に使う）
-#   count=<数>               その commit までの履歴の commit 数。子孫は日時に関係なく必ず大きい
-#                            （浅い clone では数えられないので 0）
 #   release=<VERSION の値>   その tree の版（npm の版との新旧を比べる）
 # 記録が「無い」ことと「あるのに読めない・壊れている」ことは別に扱う。壊れているときに npm の
 # 案内へ戻すと、fork の導入が黙って上流の版に替わるので、修復のしかただけを出して止まる。
@@ -45,17 +42,14 @@ _agmsg_source_commit_ok() {   # <commit>
   case "$1" in *[!0123456789abcdef]*) return 1 ;; esac
 }
 
-# 日時と数。空は「分からない」（0）、数字でないものと桁あふれは壊れた値。
-_agmsg_source_number_ok() { [ "${#1}" -le 18 ] || return 1; case "$1" in *[!0123456789]*) return 1 ;; esac; }
-
-_agmsg_source_clear() { AGMSG_SRC_REPO=""; AGMSG_SRC_COMMIT=""; AGMSG_SRC_TIME=0; AGMSG_SRC_COUNT=0; AGMSG_SRC_RELEASE=""; }
+_agmsg_source_clear() { AGMSG_SRC_REPO=""; AGMSG_SRC_COMMIT=""; AGMSG_SRC_RELEASE=""; }
 _agmsg_source_clear
 
 # <src dir> が fork の checkout なら AGMSG_SRC_* に入れて 0。上流、git でないもの、github.com で
 # ないものは 1。親の repo を自分と取り違えないよう、checkout の最上位が <src dir> のときだけ読む
 # （Windows の git は C:/... で答えるので cygpath でも比べる。install.sh の agmsg_source_version と同じ）。
 agmsg_source_detect() {   # <src dir>
-  local dir="$1" top physical native="" url repo commit when count=0 release=""
+  local dir="$1" top physical native="" url repo commit release=""
   _agmsg_source_clear
   top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || return 1
   physical="$(cd -P "$dir" 2>/dev/null && pwd)" || physical=""
@@ -66,16 +60,10 @@ agmsg_source_detect() {   # <src dir>
   [ "$(printf '%s' "$repo" | tr 'A-Z' 'a-z')" != "$AGMSG_SOURCE_UPSTREAM" ] || return 1
   commit="$(git -C "$dir" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" || return 1
   _agmsg_source_commit_ok "$commit" || return 1
-  when="$(git -C "$dir" show -s --format=%ct HEAD 2>/dev/null)" || when=0
-  case "$when" in ''|*[!0-9]*) when=0 ;; esac
-  if [ "$(git -C "$dir" rev-parse --is-shallow-repository 2>/dev/null)" = false ]; then
-    count="$(git -C "$dir" rev-list --count HEAD 2>/dev/null)" || count=0
-    case "$count" in ''|*[!0-9]*) count=0 ;; esac
-  fi
   if [ -f "$dir/VERSION" ]; then { IFS= read -r release < "$dir/VERSION"; } 2>/dev/null || true; fi
   release="${release%$'\r'}"; release="${release#v}"
   case "$release" in *[!0-9A-Za-z.-]*) release="" ;; esac
-  AGMSG_SRC_REPO="$repo"; AGMSG_SRC_COMMIT="$commit"; AGMSG_SRC_TIME="$when"; AGMSG_SRC_COUNT="$count"; AGMSG_SRC_RELEASE="$release"
+  AGMSG_SRC_REPO="$repo"; AGMSG_SRC_COMMIT="$commit"; AGMSG_SRC_RELEASE="$release"
 }
 
 # 導入の記録を書く。fork の checkout でなければ、前の導入が残した記録を消す（npm の版に入れ
@@ -87,8 +75,8 @@ agmsg_source_write() {   # <src dir> <skill dir>
   elif [ -d "$skill/SOURCE" ]; then rmdir "$skill/SOURCE" 2>/dev/null || return 1; fi
   if ! agmsg_source_detect "$1"; then rm -f "$skill/SOURCE"; return; fi
   tmp="$skill/SOURCE.tmp.$$"
-  if printf 'repo=%s\ncommit=%s\ncommitted=%s\ncount=%s\nrelease=%s\n' \
-      "$AGMSG_SRC_REPO" "$AGMSG_SRC_COMMIT" "$AGMSG_SRC_TIME" "$AGMSG_SRC_COUNT" "$AGMSG_SRC_RELEASE" > "$tmp" &&
+  if printf 'repo=%s\ncommit=%s\nrelease=%s\n' \
+      "$AGMSG_SRC_REPO" "$AGMSG_SRC_COMMIT" "$AGMSG_SRC_RELEASE" > "$tmp" &&
      mv -f "$tmp" "$skill/SOURCE"; then return 0; fi
   rm -f "$tmp"
   return 1
@@ -108,17 +96,11 @@ agmsg_source_load() {   # <skill dir>
       case "$line" in
         repo=*) AGMSG_SRC_REPO="$v" ;;
         commit=*) AGMSG_SRC_COMMIT="$v" ;;
-        committed=*) AGMSG_SRC_TIME="$v" ;;
-        count=*) AGMSG_SRC_COUNT="$v" ;;
         release=*) AGMSG_SRC_RELEASE="$v" ;;
       esac
     done < "$f"; } 2>/dev/null; then _agmsg_source_clear; return 2; fi
-  if _agmsg_source_repo_ok "$AGMSG_SRC_REPO" && _agmsg_source_commit_ok "$AGMSG_SRC_COMMIT" &&
-     _agmsg_source_number_ok "$AGMSG_SRC_TIME" && _agmsg_source_number_ok "$AGMSG_SRC_COUNT"; then
-    case "$AGMSG_SRC_RELEASE" in
-      *[!0-9A-Za-z.-]*) ;;
-      *) AGMSG_SRC_TIME="${AGMSG_SRC_TIME:-0}"; AGMSG_SRC_COUNT="${AGMSG_SRC_COUNT:-0}"; return 0 ;;
-    esac
+  if _agmsg_source_repo_ok "$AGMSG_SRC_REPO" && _agmsg_source_commit_ok "$AGMSG_SRC_COMMIT"; then
+    case "$AGMSG_SRC_RELEASE" in *[!0-9A-Za-z.-]*) ;; *) return 0 ;; esac
   fi
   _agmsg_source_clear
   return 2
@@ -132,6 +114,21 @@ agmsg_source_recovery() {   # <skill dir>
   name="${skill##*/}"; [ "$name" = agmsg ] && name=""
   printf 'bash install.sh --update%s in a clone of the GitHub repository this install came from, with the commit its owner names checked out (%s/SOURCE is damaged or cannot be read, so the repository and the commit cannot be named here; that run writes the file again)' \
     "${name:+ --cmd $name}" "$skill"
+}
+
+# <new> が <old> の子孫だと確かめられたら 0。別の枝、逆の順、取得の失敗など、それ以外はすべて 1。
+# commit の数や日時では、枝分かれした版を新しいと取り違えるので、履歴そのもので確かめる。
+# 手元の checkout（あれば）で分からなければ、GitHub から履歴だけを使い捨ての場所に取って見る。
+agmsg_source_descends() {   # <repo> <old> <new> [checkout]
+  local d rc=1
+  [ -z "${4:-}" ] || ! git -C "$4" merge-base --is-ancestor "$2" "$3" 2>/dev/null || return 0
+  d="$(mktemp -d)" || return 1
+  if git init -q --bare "$d/h" 2>/dev/null &&
+     GIT_TERMINAL_PROMPT=0 git -C "$d/h" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 \
+       fetch -q --no-tags --filter=tree:0 "https://github.com/$1" "$3" </dev/null 2>/dev/null &&
+     git -C "$d/h" merge-base --is-ancestor "$2" "$3" 2>/dev/null; then rc=0; fi
+  rm -rf -- "$d"
+  return "$rc"
 }
 
 # <repo> の <commit> を取り、照合してから install.sh を動かす 1 行。Duet の復元スクリプト、dots の

@@ -52,12 +52,12 @@ test("installUpdateCommand: a damaged or unreadable SOURCE names the repair and 
   const commit = "0123456789abcdef0123456789abcdef01234567";
   mkdirSync(root, { recursive: true });
   assert.match(installUpdateCommand(root), /^npx -y agmsg@latest install --update --cmd agmsg-side$/);
-  writeFileSync(file, `repo=someone/agmsg\ncommit=${commit}\ncommitted=1\ncount=1\nrelease=1.11.0-rc.17\n`);
+  writeFileSync(file, `repo=someone/agmsg\ncommit=${commit}\nrelease=1.11.0-rc.17\n`);
   assert.match(installUpdateCommand(root), new RegExp(`^\\( c=${commit}; `));
   const broken = {
     empty: "", "cut commit": `repo=someone/agmsg\ncommit=${commit.slice(0, 20)}`, "no repo": `commit=${commit}\n`,
-    "bad repo": `repo=a/b;id\ncommit=${commit}\n`, "bad time": `repo=someone/agmsg\ncommit=${commit}\ncommitted=x\n`,
-    "bad count": `repo=someone/agmsg\ncommit=${commit}\ncount=-1\n`, "bad release": `repo=someone/agmsg\ncommit=${commit}\nrelease=$(id)\n`,
+    "bad repo": `repo=a/b;id\ncommit=${commit}\n`,
+    "bad release": `repo=someone/agmsg\ncommit=${commit}\nrelease=$(id)\n`,
     directory: null, "dangling link": null,
   };
   for (const [name, text] of Object.entries(broken)) {

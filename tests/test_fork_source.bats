@@ -162,11 +162,11 @@ _tree_sum() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 c
 @test "fork source: Duet's setup script follows a newer commit and is never moved back, by the fork or by npm" {
   local s="$AGMSG_DUET_SETUP_PATH" lib="$REPO_ROOT/scripts/lib/duet-backup.sh" rel
   rel="$(cat "$REPO_ROOT/VERSION")"
-  _sd() {   # <dir> [commit time]
+  _sd() {   # <dir> [commit]
     mkdir -p "$1/run"; printf '0123456789abcdef\n' > "$1/run/duet-locator"
-    [ -z "${2:-}" ] || printf 'repo=%s\ncommit=%s\ncommitted=%s\nrelease=%s\n' "$FORK_REPO" "$2" "$3" "$rel" > "$1/SOURCE"
+    [ -z "${2:-}" ] || printf 'repo=%s\ncommit=%s\nrelease=%s\n' "$FORK_REPO" "$2" "$rel" > "$1/SOURCE"
   }
-  _sd "$T/A/agmsg" "$COMMIT_A" 100; _sd "$T/B/agmsg" "$COMMIT_B" 200; _sd "$T/N/agmsg"
+  _sd "$T/A/agmsg" "$COMMIT_A"; _sd "$T/B/agmsg" "$COMMIT_B"; _sd "$T/N/agmsg"
   _w() { bash -c '. "$1"; agmsg_duet_write_setup "$2" "$3"' _ "$lib" "$T/$1/agmsg" "$2"; }
   _w A latest; grep -Fq "( c=$COMMIT_A; " "$s"
   grep -Fq -- '--locator 0123456789abcdef' "$s"
@@ -385,10 +385,8 @@ _break_source() {   # <skill dir> <形>
   case "$2" in
     empty) : > "$f" ;;
     cut) printf 'repo=%s\ncommit=%s' "$FORK_REPO" "${COMMIT_A:0:20}" > "$f" ;;
-    no-repo) printf 'commit=%s\ncommitted=1\ncount=1\nrelease=1.0.0\n' "$COMMIT_A" > "$f" ;;
+    no-repo) printf 'commit=%s\nrelease=1.0.0\n' "$COMMIT_A" > "$f" ;;
     bad-repo) printf 'repo=a/b;id\ncommit=%s\n' "$COMMIT_A" > "$f" ;;
-    bad-time) printf 'repo=%s\ncommit=%s\ncommitted=x1\n' "$FORK_REPO" "$COMMIT_A" > "$f" ;;
-    bad-count) printf 'repo=%s\ncommit=%s\ncount=1234567890123456789\n' "$FORK_REPO" "$COMMIT_A" > "$f" ;;
     bad-release) printf 'repo=%s\ncommit=%s\nrelease=1.0 $(id)\n' "$FORK_REPO" "$COMMIT_A" > "$f" ;;
     trailing) printf 'repo=%s=\ncommit=%s\n' "$FORK_REPO" "$COMMIT_A" > "$f" ;;
     dir) mkdir "$f" ;;
@@ -406,7 +404,7 @@ _js_update() { node --input-type=module -e "const m = await import('file://$1/sc
   local s="$HOME/.agents/skills/agmsg-side" kind want arg
   mkdir -p "$HOME/.codex"
   want="bash install.sh --update --cmd agmsg-side in a clone of the GitHub repository this install came from"
-  for kind in empty cut no-repo bad-repo bad-time bad-count bad-release trailing dir dangling unreadable; do
+  for kind in empty cut no-repo bad-repo bad-release trailing dir dangling unreadable; do
     # root は権限の無いファイルも読めるので、root のときは確かめられない。
     [ "$kind" != unreadable ] || [ "$(id -u)" -ne 0 ] || continue
     _break_source "$s" "$kind"; echo "形: $kind"
@@ -527,30 +525,58 @@ _js_update() { node --input-type=module -e "const m = await import('file://$1/sc
   [ "$status" -eq 0 ]; _at_commit "$COMMIT_S"
 }
 
-@test "fork source: commits on separate branches move the setup script only when an install finishes; an unknown order keeps it" {
-  local s="$AGMSG_DUET_SETUP_PATH" rel; rel="$(cat "$REPO_ROOT/VERSION")"
-  _src() {   # <名前> <repo> <commit> <日時> <数>
+@test "fork source: outside a finished update, Duet's setup script moves only to a confirmed descendant; a separate branch, a shallow clone or a failed fetch keeps it and says so" {
+  local s="$AGMSG_DUET_SETUP_PATH" why
+  # P から S（2 件先）と R（1 件先）に分かれている。どちらも相手の子孫ではない。
+  [ "$(git -C "$FIX" rev-list --count "$COMMIT_P..$COMMIT_S")" -eq 2 ]
+  [ "$(git -C "$FIX" rev-list --count "$COMMIT_P..$COMMIT_R")" -eq 1 ]
+  _src() {   # <名前> <repo> <commit>: 本物の checkout から記録を作る
     mkdir -p "$T/$1/agmsg/run"
-    printf 'repo=%s\ncommit=%s\ncommitted=%s\ncount=%s\nrelease=%s\n' "$2" "$3" "$4" "$5" "$rel" > "$T/$1/agmsg/SOURCE"
+    _checkout "$3" "$T/co-$1" "https://github.com/$2"
+    bash -c '. "$1"; agmsg_source_write "$2" "$3"' _ "$REPO_ROOT/scripts/lib/install-source.sh" "$T/co-$1" "$T/$1/agmsg"
+    grep -Fxq "commit=$3" "$T/$1/agmsg/SOURCE"
   }
-  _w() { bash -c '. "$1"; agmsg_duet_write_setup "$2" latest "$3"' _ "$REPO_ROOT/scripts/lib/duet-backup.sh" "$T/$1/agmsg" "${2:-}"; }
+  _w() {   # <名前> [fresh|update] [checkout]
+    bash -c '. "$1"; agmsg_duet_write_setup "$2" latest "$3" "$4" && agmsg_duet_setup_kept_note "$2"' _ "$REPO_ROOT/scripts/lib/duet-backup.sh" "$T/$1/agmsg" "${2:-}" "${3:-}" > "$T/note"
+  }
   _is() { grep -Fq "( c=$1; " "$s"; }
-  _src Q "$FORK_REPO" "$COMMIT_Q" 100 4; _src R "$FORK_REPO" "$COMMIT_R" 100 4
-  _src O other/agmsg "$COMMIT_A" 900 9
-  _w Q; _is "$COMMIT_Q"
-  # 同じ秒、同じ数の別の枝: 導入が終わったときだけ替わる。
-  _w R; _is "$COMMIT_Q"
-  _w R installed; _is "$COMMIT_R"
-  _w Q; _is "$COMMIT_R"
-  # 別の repo も同じ。
-  _w O; _is "$COMMIT_R"
-  _w O installed; _is "$COMMIT_A"
-  _w R; _is "$COMMIT_A"
-  _w R installed; _is "$COMMIT_R"
-  # 数の分からないもの（浅い clone）: 日時が新しいときだけ替わり、同じ秒なら残す。
-  _src Q "$FORK_REPO" "$COMMIT_Q" 100 0; _w Q installed; _is "$COMMIT_R"
-  _src Q "$FORK_REPO" "$COMMIT_Q" 101 0; _w Q; _is "$COMMIT_Q"
-  # 頭の行が壊れたスクリプトは書き直す。
+  _kept() { _is "$1"; grep -Fq "it was kept because this commit" "$T/note"; }
+  _src P "$FORK_REPO" "$COMMIT_P"; _src S "$FORK_REPO" "$COMMIT_S"; _src R "$FORK_REPO" "$COMMIT_R"
+  _src O other/agmsg "$COMMIT_A"
+  for why in '' fresh; do
+    rm -f "$s"; _w P "$why"; _is "$COMMIT_P"; [ ! -s "$T/note" ]
+    # 子孫だと確かめられたら替わる（日時は逆でもよい）。祖先には戻らない。
+    _w S "$why"; _is "$COMMIT_S"; [ ! -s "$T/note" ]
+    _w P "$why"; _kept "$COMMIT_S"
+    # 件数の少ない枝から
+    _w R "$why"; _kept "$COMMIT_S"
+    # 件数の多い枝から
+    rm "$s"; _w R "$why"; _is "$COMMIT_R"
+    _w S "$why"; _kept "$COMMIT_R"
+    # 別の repo
+    _w O "$why"; _kept "$COMMIT_R"
+  done
+  # 更新が終わったときは、別の枝でも別の repo でも、その commit を指す。祖先には戻らない。
+  _w S update; _is "$COMMIT_S"
+  _w R update; _is "$COMMIT_R"
+  _w P update; _kept "$COMMIT_R"
+  _w O update; _is "$COMMIT_A"
+  _w P update; _is "$COMMIT_P"
+  # 浅い clone: 手元の履歴では分からないので、GitHub から取って確かめる。取れなければ残す。
+  git clone -q --depth 1 --branch same "file://$FIX" "$T/shallow"
+  [ "$(git -C "$T/shallow" rev-list --count HEAD)" -eq 1 ]
+  mkdir "$T/home-off"; _serve "$T/nowhere" "$T/home-off"
+  HOME="$T/home-off" _w S; _kept "$COMMIT_P"
+  HOME="$T/home-off" _w S fresh "$T/shallow"; _kept "$COMMIT_P"
+  _w S fresh "$T/shallow"; _is "$COMMIT_S"
+  # 履歴のそろった checkout なら、取れなくても手元で確かめられる。
+  rm "$s"; _w P
+  HOME="$T/home-off" _w S fresh "$T/co-S"; _is "$COMMIT_S"
+  # 取れなくても、更新が終わったときはその commit を指す。
+  HOME="$T/home-off" _w R update "$T/shallow"; _is "$COMMIT_R"
+  # 頭の行が壊れたスクリプト: 比べる相手が分からないので、更新のほかは残す。
   sed "s/^# agmsg-source: .*/# agmsg-source: broken/" "$s" > "$s.x"; mv "$s.x" "$s"
-  _w R; _is "$COMMIT_R"
+  _w S; _kept "$COMMIT_R"
+  _w S update; _is "$COMMIT_S"
+  [ -z "$(ls -A "$TMPDIR" | grep '^tmp\.' || true)" ]
 }

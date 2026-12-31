@@ -54,9 +54,9 @@ function readInstallSource(installRoot) {
     return { broken: true };
   }
   const record = Object.fromEntries(text.replaceAll("\0", "").split(/\r?\n/).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
-  const { repo = "", commit = "", committed = "", count = "", release = "" } = record;
+  const { repo = "", commit = "", release = "" } = record;
   const repoOk = /^[A-Za-z0-9._][A-Za-z0-9._-]*\/[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(repo) && !repo.includes("..");
-  if (!repoOk || !/^[0-9a-f]{40}$/.test(commit) || ![committed, count].every((n) => /^[0-9]{0,18}$/.test(n)) || !/^[0-9A-Za-z.-]*$/.test(release)) return { broken: true };
+  if (!repoOk || !/^[0-9a-f]{40}$/.test(commit) || !/^[0-9A-Za-z.-]*$/.test(release)) return { broken: true };
   return { repo, commit };
 }
 

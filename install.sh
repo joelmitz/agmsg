@@ -336,8 +336,8 @@ agmsg_install_duet_setup_script() {   # <skill_dir> <fresh|update>
   v="$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null)"; v="${v#v}"
   case "$v" in ''|*[!0-9A-Za-z.-]*) return 0 ;; esac
   path="$(agmsg_duet_setup_path)"
-  # "installed": 導入が終わったところ（fork 専用。duet-backup.sh）。
-  if agmsg_duet_write_setup "$skill" "$v" installed; then
+  # 後ろの 2 つは fork 専用: 導入が終わったことと、履歴を見る checkout（duet-backup.sh）。
+  if agmsg_duet_write_setup "$skill" "$v" "$2" "$SCRIPT_DIR"; then
     kept="$(agmsg_duet_setup_kept_note "$skill")"
     if [ -n "$kept" ]; then echo "  ! setup script at $path still installs agmsg $(agmsg_duet_setup_version "$path")$kept" >&2
     else echo "  ✓ setup script at $path installs agmsg $(agmsg_duet_setup_version "$path")"; fi
