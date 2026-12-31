@@ -5,6 +5,11 @@
 #
 # Sourced. Needs SKILL_DIR or an explicit <skill_dir> argument.
 
+# fork 専用: 導入元の記録（install-source.sh）を読む。ファイルが無ければ上流と同じ動きになる。
+# shellcheck source=install-source.sh
+[ ! -f "${BASH_SOURCE[0]%/*}/install-source.sh" ] || . "${BASH_SOURCE[0]%/*}/install-source.sh"
+command -v agmsg_source_load >/dev/null 2>&1 || { agmsg_source_load() { return 1; }; agmsg_source_newer_hint() { :; }; }
+
 # This install's backup locator: 16 hex characters, not a secret, kept in
 # run/duet-locator. It keys the folder, so two Duet containers of one project
 # never share a root even if the mount is shared. A fresh container learns it
@@ -44,6 +49,13 @@ agmsg_duet_backup_root() {   # [skill_dir] [create]
 # 0 when <a> is a newer agmsg than <b>. Unreadable versions are never newer.
 agmsg_version_newer() {   # <a> <b>
   local a="${1#v}" b="${2#v}" ca cb pa pb
+  # fork 専用: git describe の版は、clone が持つ tag によって同じ commit でも前半が変わる。末尾の
+  # commit が同じなら同じ版とみなす（控えを書いた commit で入れ直したのに「控えのほうが新しい」と
+  # 拒まないため）。
+  local ha="${a%-dirty}" hb="${b%-dirty}"
+  case "$ha" in *-[0-9]*-g[0-9a-f]*) ha="${ha##*-g}" ;; *) ha="" ;; esac
+  case "$hb" in *-[0-9]*-g[0-9a-f]*) hb="${hb##*-g}" ;; *) hb="" ;; esac
+  if [ -n "$ha" ] && [ -n "$hb" ]; then case "$ha" in "$hb"*) return 1 ;; esac; case "$hb" in "$ha"*) return 1 ;; esac; fi
   ca="${a%%-*}"; cb="${b%%-*}"
   pa=""; pb=""
   case "$a" in *-*) pa="${a#*-}" ;; esac
@@ -74,11 +86,19 @@ agmsg_duet_setup_path() {
 }
 
 # The agmsg version a setup script installs (its npx line), or nothing. No process.
+# fork 専用: fork の commit から入れるスクリプトなら <owner>/<name>@<40 桁の commit> を出し、
+# AGMSG_SETUP_SRC（repo commit 日時 版）にも入れる。npm の形では空にする。
+AGMSG_SETUP_SRC=""
 agmsg_duet_setup_version() {   # <path>
   local line v
+  AGMSG_SETUP_SRC=""
   [ -f "$1" ] || return 0
   while IFS= read -r line; do
     case "$line" in
+      '# agmsg-source: '*)
+        AGMSG_SETUP_SRC="${line#'# agmsg-source: '}"
+        read -r v line _ <<<"$AGMSG_SETUP_SRC"
+        printf '%s@%s\n' "$v" "$line"; return 0 ;;
       'if npx -y agmsg@'*|'npx -y agmsg@'*)
         v="${line#*npx -y agmsg@}"; printf '%s\n' "${v%% *}"; return 0 ;;
     esac
@@ -88,14 +108,36 @@ agmsg_duet_setup_version() {   # <path>
 # Writes the setup script for <version> (and this install's name and locator).
 # Never moves it to an older version: a script that already installs a newer one is
 # kept. "latest" (a build that is not a published version) never replaces a script.
+# fork 専用: fork から入れたとき（SOURCE の記録があるとき）は、<version> ではなく記録の commit を
+# 入れるスクリプトを書く。新旧は、同じ repo の commit どうしなら commit の日時で、npm の版との間では
+# release で比べ、どちらの向きでも古いほうへは戻さない。
 # 0 = written or kept; 1 = the mount is missing or the write failed.
 agmsg_duet_write_setup() {   # <skill_dir> <version>
-  local sd="$1" v="$2" path old loc name cmd_flag="" tmp
+  local sd="$1" v="$2" path old loc name cmd_flag="" tmp src=0 o_repo="" o_commit="" o_time="" o_release="" same=0
   path="$(agmsg_duet_setup_path)"
   [ -d "${path%/*}" ] || return 1
+  agmsg_source_load "$sd" && src=1
+  agmsg_duet_setup_version "$path" >/dev/null   # AGMSG_SETUP_SRC を今のシェルに入れる
+  [ -z "$AGMSG_SETUP_SRC" ] || read -r o_repo o_commit o_time o_release _ <<<"$AGMSG_SETUP_SRC"
   old="$(agmsg_duet_setup_version "$path")"
   loc="$(agmsg_duet_locator "$sd" 2>/dev/null)" || loc=""
-  if [ -n "$old" ]; then
+  if [ "$src" -eq 1 ]; then
+    if [ -n "$o_repo" ]; then
+      case "$o_time" in ''|*[!0-9]*) o_time=0 ;; esac
+      if [ "$o_repo" = "${AGMSG_SRC_REPO:-}" ]; then
+        [ "$o_commit" != "${AGMSG_SRC_COMMIT:-}" ] || same=1
+        [ "$same" -eq 1 ] || [ "$o_time" -le "${AGMSG_SRC_TIME:-}" ] || return 0
+      fi
+    elif [ -n "$old" ] && [ -n "${AGMSG_SRC_RELEASE:-}" ] && agmsg_version_newer "$old" "${AGMSG_SRC_RELEASE:-}"; then
+      return 0
+    fi
+    if [ "$same" -eq 1 ] && grep -Fq -- '--turn' "$path" 2>/dev/null \
+      && { [ -z "$loc" ] || grep -Fq -- "--locator $loc" "$path" 2>/dev/null; }; then
+      return 0
+    fi
+  elif [ -n "$o_repo" ]; then
+    [ "$v" != latest ] && [ -n "$o_release" ] && agmsg_version_newer "$v" "$o_release" || return 0
+  elif [ -n "$old" ]; then
     [ "$v" != latest ] || return 0
     ! agmsg_version_newer "$old" "$v" || return 0
     # The same version is rewritten only when the file is from before the --turn form or
@@ -108,13 +150,19 @@ agmsg_duet_write_setup() {   # <skill_dir> <version>
   name="${sd%/}"; name="${name##*/}"
   [ "$name" = agmsg ] || cmd_flag=" --cmd $name"
   tmp="$sd/run/agmsg-setup.sh.tmp.$$"
+  local what="$v" install="npx -y agmsg@$v install --terminal claude-code-remote${loc:+ --locator $loc}$cmd_flag"
+  if [ "$src" -eq 1 ]; then
+    what="from https://github.com/${AGMSG_SRC_REPO:-} (commit ${AGMSG_SRC_COMMIT:-})"
+    install="$(agmsg_source_command "${AGMSG_SRC_REPO:-}" "${AGMSG_SRC_COMMIT:-}" "--terminal claude-code-remote${loc:+ --locator $loc}$cmd_flag")"
+  fi
   {
     echo '#!/bin/bash'
+    [ "$src" -eq 0 ] || echo "# agmsg-source: ${AGMSG_SRC_REPO:-} ${AGMSG_SRC_COMMIT:-} ${AGMSG_SRC_TIME:-} ${AGMSG_SRC_RELEASE:-}"
     echo '# agmsg: reinstall and restore this agent after its environment is rebuilt.'
     echo '# Runs as the environment Setup script, or from the per-turn line (with --turn) when agmsg is missing.'
     echo 'command -v sqlite3 >/dev/null 2>&1 || { echo "agmsg setup: installing sqlite3"; apt-get update -qq && apt-get install -y -qq sqlite3; }'
-    echo "echo \"agmsg setup: installing agmsg $v and restoring this agent from /mnt/project-files\""
-    echo "if npx -y agmsg@$v install --terminal claude-code-remote${loc:+ --locator $loc}$cmd_flag; then exit 0; fi"
+    echo "echo \"agmsg setup: installing agmsg $what and restoring this agent from /mnt/project-files\""
+    printf '%s\n' "if $install; then exit 0; fi"
     echo "echo \"agmsg setup: agmsg could not be installed and restored (the lines above say why). Until it is, this agent does not read its agmsg messages. Run  bash $path --turn  again; the backup on /mnt/project-files is unchanged.\""
     echo '# As the Setup script, a failure must not stop the environment from starting; the next turn tries again.'
     echo '[ "${1:-}" = --turn ] && exit 1'

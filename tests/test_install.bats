@@ -2267,6 +2267,7 @@ _duet_assert_refresh_notice_count() {   # <expected count>
 }
 
 @test "install on a Duet container: the setup script follows the installed version and is never moved to an older one" {
+  _install_as_upstream
   mkdir -p "$BATS_TEST_TMPDIR/mnt"
   _duet_install_env "$FAKE_HOME"
   [ "$status" -eq 0 ]
@@ -2293,6 +2294,7 @@ _duet_assert_refresh_notice_count() {   # <expected count>
 }
 
 @test "install on a Duet container: after a rebuild the per-turn line brings agmsg back from the mount and reads; a failed restore says so and runs nothing else" {
+  _install_as_upstream
   local oldhome="$BATS_TEST_TMPDIR/old" setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh"
   mkdir -p "$oldhome" "$BATS_TEST_TMPDIR/mnt"
   _duet_install_env "$oldhome"

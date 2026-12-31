@@ -12,9 +12,20 @@
 #   agmsg_update_command <skill dir>   prints e.g. `npx -y agmsg@latest install --update`
 #
 # Reads one file with builtins; starts no process.
+# fork 専用: GitHub の fork から入れたもの（install-source.sh の記録があるもの）には、npm ではなく
+# 同じ commit から入れ直す 1 行を出す。
+# shellcheck source=install-source.sh
+[ ! -f "${BASH_SOURCE[0]%/*}/install-source.sh" ] || . "${BASH_SOURCE[0]%/*}/install-source.sh"
+command -v agmsg_source_load >/dev/null 2>&1 || { agmsg_source_load() { return 1; }; agmsg_source_update_note() { return 1; }; }
+
 agmsg_update_command() {   # <skill dir>
   local skill="${1%/}" name version tag=latest
   name="${skill##*/}"
+  if agmsg_source_load "$skill"; then
+    [ "$name" = agmsg ] && name=""
+    agmsg_source_command "${AGMSG_SRC_REPO:-}" "${AGMSG_SRC_COMMIT:-}" "--update${name:+ --cmd $name}"
+    return 0
+  fi
   if [ -f "$skill/VERSION" ]; then
     IFS= read -r version < "$skill/VERSION" || true
     version="${version%$'\r'}"

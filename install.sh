@@ -1113,9 +1113,17 @@ agmsg_install_update_exit_note() {   # <exit status>
 }
 
 agmsg_install_state_notice() {   # <skill_dir> <reason>
+  local cmd name="${1##*/}"
+  # fork 専用: 記録（SOURCE）はこの更新の最後に書くので、ここでは今動いている installer の導入元を見る。
+  if agmsg_source_detect "$SCRIPT_DIR"; then
+    [ "$name" = agmsg ] && name=""
+    cmd="$(agmsg_source_command "$AGMSG_SRC_REPO" "$AGMSG_SRC_COMMIT" "--update${name:+ --cmd $name}")"
+  else
+    cmd="$(agmsg_update_command "$1")"
+  fi
   AGMSG_DOWN_NOTICE_ROOT="$1" down_notice_set state degraded \
     "the state of '${1##*/}' is still in $1, a directory Codex watches (not moved: $2)" \
-    "$(agmsg_update_command "$1") (the next update tries the move again)" || true
+    "$cmd (the next update tries the move again)" || true
 }
 
 agmsg_install_move_state() {
@@ -1784,6 +1792,31 @@ agmsg_install_refresh_codex_shim() {
 
 agmsg_install_write_version() {
   printf '%s\n' "$INSTALLED_VERSION" > "$SKILL_DIR/VERSION"
+  agmsg_install_write_source
+}
+
+# fork 専用: 導入元の repo と commit を記録し（scripts/lib/install-source.sh）、記録した内容を出す。
+# 記録できなければ止める: 記録が無いまま続けると、復元の案内が黙って npm の上流版を指す。
+agmsg_install_write_source() {
+  if ! agmsg_source_write "$SCRIPT_DIR" "$SKILL_DIR"; then
+    echo "  ! could not write $SKILL_DIR/SOURCE (where this install came from)" >&2
+    return 1
+  fi
+  [ -n "$AGMSG_SRC_COMMIT" ] || return 0
+  echo "  ~ source: https://github.com/$AGMSG_SRC_REPO commit $AGMSG_SRC_COMMIT (a reinstall uses the same commit)"
+  case "$INSTALLED_VERSION" in
+    *-dirty) echo "  ! this checkout has changes that are not in that commit; a reinstall brings the commit back without them" >&2 ;;
+  esac
+}
+
+# fork 専用: dots の定期の指示は、導入の側からは書き換えられない。更新のたびに、指示の commit を
+# 今の commit に直す案内を出す（直さなければ dots-wake.sh も毎回知らせる）。
+agmsg_install_dots_source_notice() {   # <skill_dir>
+  [ -f "$1/scripts/lib/duet-backup.sh" ] || return 0
+  # shellcheck source=/dev/null
+  source "$1/scripts/lib/duet-backup.sh" || return 0
+  agmsg_dots_terminal_active "$1" && agmsg_source_load "$1" || return 0
+  echo "  agent: this Dot now runs commit $AGMSG_SRC_COMMIT of https://github.com/$AGMSG_SRC_REPO. The instruction of your scheduled task \"agmsg inbox check\" must name the same commit, or a reset brings back an agmsg that cannot read your backup. In that instruction put $AGMSG_SRC_COMMIT in place of the 40-character commit everywhere (steps 2 and 3). If it names no commit, run  bash $1/scripts/host-setup.sh <team> <member>  and replace the agmsg block with the one it prints. Show the instruction as saved."
 }
 
 agmsg_install_touch_marker_and_write_version() {
@@ -2580,6 +2613,7 @@ for line in sys.stdin:
     agmsg_install_muse_hook "$SKILL_DIR"
   fi
   agmsg_install_duet_setup_script "$SKILL_DIR" update
+  agmsg_install_dots_source_notice "$SKILL_DIR"
   if [ -n "$AGMSG_RESUME_TEAMS" ]; then
     while IFS= read -r _agmsg_team; do
       [ -n "$_agmsg_team" ] || continue

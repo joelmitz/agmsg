@@ -49,6 +49,10 @@ Library tools, by path.
   <name> …` and `--restore <path> --newest-confirmed` (the agent first confirms
   that no file for this locator has a higher generation).
 
+- `source: your scheduled-check instruction names commit <old> …`（fork 専用）。GitHub の fork から
+  入れた Dot だけに出る。定期の指示は、環境が消えたときに入れ直す commit を手順 2 に、同じ commit を
+  手順 3 の `--source` に持つ。更新のあと指示を直していない間、次の行の前に毎回これが出る。
+
 Commands that change what a bundle holds (`join`, `connect`, `pull`, `rename`,
 `leave`, key changes, a queued send) end by asking `dots-wake.sh --after-change`
 for the backup line, so a reset between a change and the next check loses as

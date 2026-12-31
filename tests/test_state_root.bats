@@ -929,6 +929,7 @@ EOS
 }
 
 @test "an engine a supervisor owns keeps the state where it is, visibly, and the next update tries the move again" {
+  _install_as_upstream
   inst
   demote
   fake_engine t1
@@ -1224,6 +1225,7 @@ EOS
 }
 
 @test "agmsg daemon start during an update says the update is running; otherwise it names the update command for the install's own channel" {
+  _install_as_upstream
   inst
   # the record does not match install.db
   printf '{"install_id":"other","gen":1}\n' > "$SK/run/install-manifest.json"

@@ -44,6 +44,12 @@ case "${1:-}" in
     _usage
     ;;
   install)
+    # fork 専用: fork から入れたものには、npm ではなく同じ commit から入れ直す 1 行を出す。
+    # shellcheck source=lib/update-command.sh
+    if [ -f "$SCRIPT_DIR/../SOURCE" ] && . "$SCRIPT_DIR/lib/update-command.sh" && agmsg_source_load "$(cd "$SCRIPT_DIR/.." && pwd)"; then
+      printf 'agmsg: this agmsg is already installed; `agmsg install` does not run from here.\nTo install the same commit again, run:\n  %s\n' "$(agmsg_update_command "$(cd "$SCRIPT_DIR/.." && pwd)")" >&2
+      exit 2
+    fi
     cat >&2 <<'MSG'
 agmsg: this agmsg is already installed; `agmsg install` does not run from here.
 To install or update, run one of:

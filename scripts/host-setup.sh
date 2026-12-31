@@ -33,6 +33,16 @@ VERSION="${VERSION%-dirty}"; VERSION="${VERSION#v}"
 case "$VERSION" in *-[0-9]*-g[0-9a-f]*) VERSION=latest ;; esac
 [ -n "$VERSION" ] || VERSION=latest
 if [ "$VERSION" = latest ]; then GH_TAG="the latest GitHub release"; else GH_TAG="the GitHub tag v$VERSION"; fi
+# fork 専用: fork から入れたとき（SOURCE の記録があるとき）は、dots の指示に npm ではなく同じ commit
+# から入れ直す 1 行を書く。Duet の復元スクリプトは agmsg_duet_write_setup が記録を読む。
+# shellcheck source=scripts/lib/install-source.sh
+. "$S/lib/install-source.sh"
+DOTS_STEP2="If ~/.agents/skills/agmsg is missing (the computer was reset): npx -y agmsg@$VERSION install --terminal dots (if npm is unreachable, $GH_TAG with install.sh and the same flag)."
+DOTS_SOURCE_ARG=""
+if agmsg_source_load "$SKILL_DIR"; then
+  DOTS_STEP2="$(agmsg_source_dots_step)"
+  DOTS_SOURCE_ARG=" --source ${AGMSG_SRC_COMMIT:-}"
+fi
 rc=0
 
 line="$(bash "$S/terminal-record.sh" identify --write 2>/dev/null)" || line="host: plain (could not be identified)"
@@ -152,8 +162,8 @@ EOF
     block <<EOF
 agmsg (every check, on your own cloud computer):
 1. export PATH="\$HOME/.local/bin:\$PATH"
-2. If ~/.agents/skills/agmsg is missing (the computer was reset): npx -y agmsg@$VERSION install --terminal dots (if npm is unreachable, $GH_TAG with install.sh and the same flag).
-3. This instruction has a line "agmsg locator: <locator> (<state>)". Run bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --locator <locator> --state <state> with those two values, and do what each line says until it prints "ready" (download or upload by path with the Library tools, never reading a bundle; run each confirmation it names). When it tells you to update the locator line, replace that line. When it names Library files to delete (older generations of your own agmsg backup), delete exactly those files.
+2. $DOTS_STEP2
+3. This instruction has a line "agmsg locator: <locator> (<state>)". Run bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --locator <locator> --state <state>$DOTS_SOURCE_ARG with those two values, and do what each line says until it prints "ready" (download or upload by path with the Library tools, never reading a bundle; run each confirmation it names). When it tells you to update the locator line, replace that line. When it names Library files to delete (older generations of your own agmsg backup), delete exactly those files.
 4. List the Library files named agmsg-state-<locator>-* and run: bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --library <the names> ; follow any line it prints.
 5. bash ~/.agents/skills/agmsg/scripts/inbox.sh $TEAM $MEMBER ; answer messages addressed to you with send.sh $TEAM $MEMBER <to> "<text>", then run dots-wake.sh once more (a send asks for a backup).
 $persist_line${dots_locator_line:+

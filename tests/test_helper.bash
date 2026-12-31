@@ -77,6 +77,11 @@ if [ -n "${LC_ALL:-}" ]; then
 fi
 export LC_MESSAGES=C
 
+# fork 専用: この checkout の origin が fork でも、上流から入れたときの動き（npm の行）を試す。
+_install_as_upstream() {
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.url GIT_CONFIG_VALUE_0=https://github.com/fujibee/agmsg.git
+}
+
 # Fork: hide a host `orca` that is not the Orca IDE CLI. On a Linux desktop
 # /usr/bin/orca is GNOME's screen reader; the terminal-driver sweep and
 # where.sh's probes call `orca terminal list/show`, and the screen reader does

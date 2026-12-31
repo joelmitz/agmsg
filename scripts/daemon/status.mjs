@@ -36,7 +36,27 @@ const STARTING_STOPPING_GRACE_MS = 30_000;
 // The update command for an install, as scripts/lib/update-command.sh prints it: a release
 // updates from @latest; a prerelease names its own exact version, so a repair never moves it
 // to a release that lacks the parts of its line. A named install adds --cmd <name>.
+// fork 専用: GitHub の fork から入れたもの（<install>/SOURCE があるもの）は、npm ではなく同じ
+// commit から入れ直す 1 行にする。記録の形と文字列は scripts/lib/install-source.sh と同じ。
+export function sourceInstallCommand(repo, commit, args) {
+  return `( c=${commit}; d="$(mktemp -d)" || exit 1; trap 'rm -rf -- "$d"' EXIT; export GIT_TERMINAL_PROMPT=0; git clone -q https://github.com/${repo} "$d/agmsg" && { git -C "$d/agmsg" checkout -q --detach "$c" 2>/dev/null || { git -C "$d/agmsg" fetch -q origin "$c" && git -C "$d/agmsg" checkout -q --detach "$c"; }; } && [ "$(git -C "$d/agmsg" rev-parse HEAD)" = "$c" ] && bash "$d/agmsg/install.sh"${args ? ` ${args}` : ""} </dev/null )`;
+}
+
+function readInstallSource(installRoot) {
+  let text;
+  try { text = readFileSync(join(installRoot, "SOURCE"), "utf8"); } catch { return null; }
+  const record = Object.fromEntries(text.split(/\r?\n/).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  const { repo = "", commit = "" } = record;
+  if (!/^[A-Za-z0-9._][A-Za-z0-9._-]*\/[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(repo) || repo.includes("..") || !/^[0-9a-f]{40}$/.test(commit)) return null;
+  return { repo, commit };
+}
+
 export function installUpdateCommand(installRoot) {
+  const source = readInstallSource(installRoot);
+  if (source) {
+    const cmd = String(installRoot || "").replace(/\/+$/, "").split("/").pop();
+    return sourceInstallCommand(source.repo, source.commit, `--update${cmd && cmd !== "agmsg" ? ` --cmd ${cmd}` : ""}`);
+  }
   let tag = "latest";
   try {
     let v = readFileSync(join(installRoot, "VERSION"), "utf8").split(/\r?\n/)[0].trim();

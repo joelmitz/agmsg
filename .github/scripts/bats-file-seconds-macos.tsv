@@ -291,5 +291,6 @@ test_agmsgd_codex_record_delivery.bats	19
 test_bundle_core_fetch.bats	1
 test_ci_sharding_fork.bats	1
 test_fork_daily_rerun_2nd.bats	1
+test_fork_source.bats	60
 test_fork_sync_workflow.bats	2
 test_helper_host_isolation.bats	2

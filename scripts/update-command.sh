@@ -35,6 +35,13 @@ case "${1:-}" in
   *) echo "usage: update-command.sh [--newest|--newer-only]" >&2; exit 2 ;;
 esac
 
+# fork 専用: fork から入れたものは npm に聞かない。進む先の commit は持ち主が決めるので、
+# stdout には何も出さず、入れ方を stderr に書く。
+if agmsg_source_load "$SKILL_DIR"; then
+  if [ "$newer_only" -eq 0 ]; then echo "agmsg: $(agmsg_source_update_note "$SKILL_DIR")" >&2; fi
+  exit 3
+fi
+
 if raw_version="$(agmsg_source_build_version "$SKILL_DIR")"; then
   if [ "$newer_only" -eq 0 ]; then
     echo "agmsg: this install was built from source ($raw_version); update it by running install.sh --update from that clone." >&2

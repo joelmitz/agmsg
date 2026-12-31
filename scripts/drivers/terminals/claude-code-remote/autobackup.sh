@@ -250,7 +250,7 @@ cmd_restore() {
     case "$bv" in
       *.*.*)
         if agmsg_version_newer "$bv" "$cur_ver"; then
-          echo "this backup was written by agmsg $bv; install that version or newer" >&2
+          echo "this backup was written by agmsg $bv$(agmsg_source_newer_hint "$SKILL_DIR"); install that version or newer" >&2
           return 11
         fi ;;
     esac
