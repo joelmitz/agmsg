@@ -33,6 +33,17 @@ VERSION="${VERSION%-dirty}"; VERSION="${VERSION#v}"
 case "$VERSION" in *-[0-9]*-g[0-9a-f]*) VERSION=latest ;; esac
 [ -n "$VERSION" ] || VERSION=latest
 if [ "$VERSION" = latest ]; then GH_TAG="the latest GitHub release"; else GH_TAG="the GitHub tag v$VERSION"; fi
+# fork 専用: fork から入れたとき（SOURCE の記録があるとき）は、dots の指示に npm ではなく同じ commit
+# から入れ直す 1 行を書く。Duet の復元スクリプトは agmsg_duet_write_setup が記録を読む。
+# shellcheck source=scripts/lib/install-source.sh
+. "$S/lib/install-source.sh"
+DOTS_STEP2="If ~/.agents/skills/agmsg is missing (the computer was reset): npx -y agmsg@$VERSION install --terminal dots (if npm is unreachable, $GH_TAG with install.sh and the same flag)."
+DOTS_SOURCE_ARG=""
+SOURCE_STATE=0; agmsg_source_load "$SKILL_DIR" || SOURCE_STATE=$?
+if [ "$SOURCE_STATE" -eq 0 ]; then
+  DOTS_STEP2="$(agmsg_source_dots_step)"
+  DOTS_SOURCE_ARG=" --source ${AGMSG_SRC_COMMIT:-}"
+fi
 rc=0
 
 line="$(bash "$S/terminal-record.sh" identify --write 2>/dev/null)" || line="host: plain (could not be identified)"
@@ -66,6 +77,14 @@ daemon_start() {
 
 persist_line="My owner set up agmsg team $TEAM on $(date +%Y-%m-%d); I handle its messages as the agmsg skill says."
 
+# fork 専用: 導入元の記録が壊れていると、環境が消えたあとに入れ直す行を書けない。npm の行で代える
+# と上流の版が入るので、入れ直しの行を書く 2 つの host では、何も変えずに直し方を出して止まる。
+case "$SOURCE_STATE:$host" in
+  2:claude-code-remote|2:dots)
+    fail_ "nothing was set up: the line that reinstalls agmsg after a rebuild cannot be written. Run this, then run host-setup.sh again: $(agmsg_source_recovery "$SKILL_DIR")"
+    exit 1 ;;
+esac
+
 case "$host" in
   muse)
     if out="$(bash "$S/muse-hook.sh" install 2>&1)"; then done_ "wake hook installed (${out#agmsg: })"
@@ -94,7 +113,7 @@ case "$host" in
     # shellcheck source=scripts/lib/duet-backup.sh
     . "$S/lib/duet-backup.sh"
     setup="$(agmsg_duet_setup_path)"
-    if agmsg_duet_write_setup "$SKILL_DIR" "$VERSION"; then done_ "setup script at $setup installs agmsg $(agmsg_duet_setup_version "$setup")"
+    if agmsg_duet_write_setup "$SKILL_DIR" "$VERSION"; then done_ "setup script at $setup installs agmsg $(agmsg_duet_setup_version "$setup")$(agmsg_duet_setup_kept_note "$SKILL_DIR")"
     else fail_ "the setup script could not be written to $setup (is /mnt/project-files mounted?); after a rebuild this agent cannot bring agmsg back by itself until it is"; fi
     echo "agent: write this line into the project's CLAUDE.md even when the owner is in this session, replacing an earlier agmsg line if there is one (a line there about the hourly check is not an agmsg line: leave it as it is):"
     # The session variable stays literal in the written line (the agent's shell expands it each
@@ -152,8 +171,8 @@ EOF
     block <<EOF
 agmsg (every check, on your own cloud computer):
 1. export PATH="\$HOME/.local/bin:\$PATH"
-2. If ~/.agents/skills/agmsg is missing (the computer was reset): npx -y agmsg@$VERSION install --terminal dots (if npm is unreachable, $GH_TAG with install.sh and the same flag).
-3. This instruction has a line "agmsg locator: <locator> (<state>)". Run bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --locator <locator> --state <state> with those two values, and do what each line says until it prints "ready" (download or upload by path with the Library tools, never reading a bundle; run each confirmation it names). When it tells you to update the locator line, replace that line. When it names Library files to delete (older generations of your own agmsg backup), delete exactly those files.
+2. $DOTS_STEP2
+3. This instruction has a line "agmsg locator: <locator> (<state>)". Run bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --locator <locator> --state <state>$DOTS_SOURCE_ARG with those two values, and do what each line says until it prints "ready" (download or upload by path with the Library tools, never reading a bundle; run each confirmation it names). When it tells you to update the locator line, replace that line. When it names Library files to delete (older generations of your own agmsg backup), delete exactly those files.
 4. List the Library files named agmsg-state-<locator>-* and run: bash ~/.agents/skills/agmsg/scripts/dots-wake.sh --library <the names> ; follow any line it prints.
 5. bash ~/.agents/skills/agmsg/scripts/inbox.sh $TEAM $MEMBER ; answer messages addressed to you with send.sh $TEAM $MEMBER <to> "<text>", then run dots-wake.sh once more (a send asks for a backup).
 $persist_line${dots_locator_line:+

@@ -20,6 +20,8 @@
 # Prints one command line on stdout; with --newest and nothing newer it prints the repair
 # command and says so on stderr. One npm process with --newest on a prerelease and with
 # --newer-only; none otherwise.
+# fork 専用: 導入元の記録（SOURCE）が壊れているときは、どの形でも stdout に何も出さず、直し方を
+# stderr に書いて 3 で終わる（--newer-only は何も書かない）。
 set -u
 SCRIPT_DIR="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
 SKILL_DIR="${SCRIPT_DIR%/*}"
@@ -29,11 +31,21 @@ SKILL_DIR="${SCRIPT_DIR%/*}"
 . "$SCRIPT_DIR/lib/duet-backup.sh"
 
 case "${1:-}" in
-  "") agmsg_update_command "$SKILL_DIR"; echo; exit 0 ;;
+  "") newer_only=0 ;;
   --newest) newer_only=0 ;;
   --newer-only) newer_only=1 ;;
   *) echo "usage: update-command.sh [--newest|--newer-only]" >&2; exit 2 ;;
 esac
+
+src=0; agmsg_source_load "$SKILL_DIR" || src=$?
+if [ -z "${1:-}" ] && [ "$src" -ne 2 ]; then agmsg_update_command "$SKILL_DIR"; echo; exit 0; fi
+
+# fork 専用: fork から入れたものは npm に聞かない。進む先の commit は持ち主が決めるので、
+# stdout には何も出さず、入れ方を stderr に書く。
+if [ "$src" -ne 1 ]; then
+  if [ "$newer_only" -eq 0 ]; then echo "agmsg: $(agmsg_source_update_note "$SKILL_DIR")" >&2; fi
+  exit 3
+fi
 
 if raw_version="$(agmsg_source_build_version "$SKILL_DIR")"; then
   if [ "$newer_only" -eq 0 ]; then

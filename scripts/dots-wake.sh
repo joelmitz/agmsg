@@ -526,7 +526,7 @@ _verify_bundle() {   # <file> <locator> [slot]
   gen="$(_mf generation || true)"; case "$gen" in ''|*[!0-9]*) VWHY="the manifest has no generation"; return 1 ;; esac
   BUNDLE_GEN="$gen"; BUNDLE_ID="$(_mf snapshot || true)"; BUNDLE_PARENT="$(_mf parent || true)"; BUNDLE_CREATED="$(_mf created || true)"
   bver="$(_mf agmsg_version || true)"
-  if [ -n "$bver" ] && agmsg_version_newer "$bver" "$(_installed_version)"; then BUNDLE_NEWER="$bver"; return 2; fi
+  if [ -n "$bver" ] && agmsg_version_newer "$bver" "$(_installed_version)"; then BUNDLE_NEWER="$bver$(agmsg_source_newer_hint "$SKILL_DIR")"; return 2; fi
   want="$(_mf payload_sha256 || true)"; got="$(_sha256 "$STAGE/$slot/ok/payload.tgz")"
   [ -n "$want" ] && [ "$want" = "$got" ] || { VWHY="the bundle is damaged (checksum differs)"; return 1; }
   mkdir -p "$STAGE/$slot/payload" && tar -xzf "$STAGE/$slot/ok/payload.tgz" -C "$STAGE/$slot/payload" 2>/dev/null || { VWHY="the payload cannot be unpacked"; return 1; }
@@ -782,11 +782,12 @@ cmd_resend() {   # <loc> <path>
 
 # --- entry -------------------------------------------------------------------
 
-MODE=wake; ARG_LOC=""; ARG_STATE=""; ARG_ID=""; ARG_PATH=""; CONFIRMED=0; NAMES=(); PATHS=()
+MODE=wake; ARG_SOURCE=""; ARG_LOC=""; ARG_STATE=""; ARG_ID=""; ARG_PATH=""; CONFIRMED=0; NAMES=(); PATHS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --locator) ARG_LOC="${2:-}"; shift 2 ;;
     --state) ARG_STATE="${2:-}"; shift 2 ;;
+    --source) ARG_SOURCE="${2:-}"; shift 2 ;;   # fork 専用: 指示に書いてある commit
     --uploaded) MODE=uploaded; ARG_ID="${2:-}"; shift 2 ;;
     --locator-saved) MODE=saved; shift ;;
     --restore) MODE=restore; shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do PATHS+=("$1"); shift; done ;;
@@ -797,7 +798,7 @@ while [ $# -gt 0 ]; do
     --status) MODE=status; shift ;;
     --listing-failed) MODE=failed; shift ;;
     --listing) MODE=listing; shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do NAMES+=("$1"); shift; done ;;
-    *) _stop "usage: dots-wake.sh [--locator <loc> --state <state>] [--uploaded <id> | --locator-saved | --restore <path> --newest-confirmed | --listing <names...> | --listing-failed | --after-change]"; exit 2 ;;
+    *) _stop "usage: dots-wake.sh [--locator <loc> --state <state>] [--source <commit>] [--uploaded <id> | --locator-saved | --restore <path> --newest-confirmed | --listing <names...> | --listing-failed | --after-change]"; exit 2 ;;
   esac
 done
 
@@ -809,6 +810,16 @@ if ! _lock_take; then
   if [ "$MODE" = after ]; then exit 0; fi
   _say "another check is running; this one does nothing and the next check tries again."
   exit 0
+fi
+
+# fork 専用: 定期の指示は、自分が入れ直す commit を --source で渡す。今の導入と違えば（更新の
+# あと指示を直していなければ）、直すまで毎回 1 行出す。古いままだと、環境が消えたときに古い
+# commit が入り、新しい控えを読めない。
+_src=0; agmsg_source_load "$SKILL_DIR" || _src=$?
+if [ "$_src" -eq 2 ] && [ "$MODE" = wake ]; then
+  _say "source: this computer cannot tell which commit it runs, so your scheduled-check instruction cannot be checked against it. Tell your owner to have this run: $(agmsg_source_recovery "$SKILL_DIR"). Leave the instruction as it is. Then go on with the next line."
+elif [ "$_src" -eq 0 ] && [ -n "$ARG_SOURCE" ] && [ "$ARG_SOURCE" != "${AGMSG_SRC_COMMIT:-}" ]; then
+  _say "source: your scheduled-check instruction names commit $ARG_SOURCE, but this computer runs ${AGMSG_SRC_COMMIT:-}. In that instruction put ${AGMSG_SRC_COMMIT:-} in place of $ARG_SOURCE everywhere (steps 2 and 3), and show it as saved; until then a reset would bring back an agmsg that cannot read your backup. Then go on with the next line."
 fi
 
 case "$MODE" in

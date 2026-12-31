@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classify, readOwnerAndIntentReadOnly, installUpdateCommand } from "../scripts/daemon/status.mjs";
@@ -43,6 +43,36 @@ test("installUpdateCommand: release -> @latest, prerelease -> its own version, n
   writeFileSync(join(b, "VERSION"), "1.11.0-rc.1-3-gabc1234\n");
   assert.equal(installUpdateCommand(a), "npx -y agmsg@latest install --update");
   assert.equal(installUpdateCommand(b), "npx -y agmsg@1.11.0-rc.1 install --update --cmd agmsg-side");
+});
+
+// fork 専用: 導入元の記録（SOURCE）が「無い」のと「壊れている・読めない」のを区別する。
+test("installUpdateCommand: a damaged or unreadable SOURCE names the repair and never npm; no SOURCE stays on npm", () => {
+  const root = join(mkdtempSync(join(tmpdir(), "agmsg-src-")), "agmsg-side");
+  const file = join(root, "SOURCE");
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  mkdirSync(root, { recursive: true });
+  assert.match(installUpdateCommand(root), /^npx -y agmsg@latest install --update --cmd agmsg-side$/);
+  writeFileSync(file, `repo=someone/agmsg\ncommit=${commit}\nrelease=1.11.0-rc.17\n`);
+  assert.match(installUpdateCommand(root), new RegExp(`^\\( c=${commit}; `));
+  const broken = {
+    empty: "", "cut commit": `repo=someone/agmsg\ncommit=${commit.slice(0, 20)}`, "no repo": `commit=${commit}\n`,
+    "bad repo": `repo=a/b;id\ncommit=${commit}\n`,
+    "bad release": `repo=someone/agmsg\ncommit=${commit}\nrelease=$(id)\n`,
+    directory: null, "dangling link": null,
+  };
+  for (const [name, text] of Object.entries(broken)) {
+    rmSync(file, { recursive: true, force: true });
+    if (name === "directory") mkdirSync(file);
+    else if (name === "dangling link") symlinkSync(join(root, "nowhere"), file);
+    else writeFileSync(file, text);
+    const line = installUpdateCommand(root);
+    assert.match(line, /^bash install\.sh --update --cmd agmsg-side in a clone of the GitHub repository/, name);
+    assert.ok(line.includes(`${file} is damaged or cannot be read`), name);
+    assert.doesNotMatch(line, /npx|npm|agmsg@/, name);
+    const { text: status } = classify({ owner: { ...baseOwner, state: "none" }, intent: { desired: "on" }, alive: false, reachable: true,
+      lastAttempt: { reason: "digest verification failed" }, updateCommand: line });
+    assert.doesNotMatch(status, /npx|npm|agmsg@/, name);
+  }
 });
 
 test("ready + reachable -> running, exit 0", () => {
