@@ -328,7 +328,7 @@ agmsg_install_duet_refresh_notice() {   # <skill_dir>
 # version (never moved to an older one; scripts/lib/duet-backup.sh), and on an update ask
 # the agent to refresh its per-turn line, which is what runs that script after a rebuild.
 agmsg_install_duet_setup_script() {   # <skill_dir> <fresh|update>
-  local skill="$1" v path
+  local skill="$1" v path kept
   [ -f "$skill/scripts/lib/duet-backup.sh" ] || return 0
   # shellcheck source=/dev/null
   source "$skill/scripts/lib/duet-backup.sh" || return 0
@@ -336,8 +336,11 @@ agmsg_install_duet_setup_script() {   # <skill_dir> <fresh|update>
   v="$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null)"; v="${v#v}"
   case "$v" in ''|*[!0-9A-Za-z.-]*) return 0 ;; esac
   path="$(agmsg_duet_setup_path)"
-  if agmsg_duet_write_setup "$skill" "$v"; then
-    echo "  ✓ setup script at $path installs agmsg $(agmsg_duet_setup_version "$path")"
+  # "installed": 導入が終わったところ（fork 専用。duet-backup.sh）。
+  if agmsg_duet_write_setup "$skill" "$v" installed; then
+    kept="$(agmsg_duet_setup_kept_note "$skill")"
+    if [ -n "$kept" ]; then echo "  ! setup script at $path still installs agmsg $(agmsg_duet_setup_version "$path")$kept" >&2
+    else echo "  ✓ setup script at $path installs agmsg $(agmsg_duet_setup_version "$path")"; fi
   else
     echo "  ! could not write the setup script to $path; after a rebuild this agent cannot bring agmsg back by itself until it is (run: bash $skill/scripts/host-setup.sh <team> <member>)" >&2
   fi
@@ -2875,13 +2878,14 @@ fi
 AGMSG_INSTALL_RESTORE_STOP=""
 agmsg_install_duet_restore "$SKILL_DIR"
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
-[ -n "$AGMSG_INSTALL_RESTORE_STOP" ] || agmsg_install_duet_setup_script "$SKILL_DIR" fresh
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
 configure_codex_sandbox || exit 1
 agmsg_install_op_phase_end || exit 1
 agmsg_install_operation_finish || exit 1
+# 復元スクリプトは、導入が最後まで終わってから今の版に合わせる（途中で失敗した版を指さないため）。
+[ -n "$AGMSG_INSTALL_RESTORE_STOP" ] || agmsg_install_duet_setup_script "$SKILL_DIR" fresh
 if [ -n "$AGMSG_INSTALL_RESTORE_STOP" ]; then
   echo "" >&2
   echo "  ! Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION), but stopped: $AGMSG_INSTALL_RESTORE_STOP" >&2

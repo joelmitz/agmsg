@@ -13,15 +13,22 @@
 #
 # Reads one file with builtins; starts no process.
 # fork 専用: GitHub の fork から入れたもの（install-source.sh の記録があるもの）には、npm ではなく
-# 同じ commit から入れ直す 1 行を出す。
+# 同じ commit から入れ直す 1 行を出す。記録が壊れているときは、npm ではなく直し方を出す。
 # shellcheck source=install-source.sh
 [ ! -f "${BASH_SOURCE[0]%/*}/install-source.sh" ] || . "${BASH_SOURCE[0]%/*}/install-source.sh"
-command -v agmsg_source_load >/dev/null 2>&1 || { agmsg_source_load() { return 1; }; agmsg_source_update_note() { return 1; }; }
+# install-source.sh が無いとき: 記録も無ければ上流と同じ。記録があれば、読めないものとして扱う。
+command -v agmsg_source_load >/dev/null 2>&1 || {
+  agmsg_source_load() { [ -e "${1%/}/SOURCE" ] || [ -L "${1%/}/SOURCE" ] || return 1; return 2; }
+  agmsg_source_recovery() { printf 'bash install.sh --update in a clone of the GitHub repository this install came from'; }
+  agmsg_source_update_note() { agmsg_source_load "$1"; [ $? -eq 2 ] || return 1; printf 'To update or repair this install, run: '; agmsg_source_recovery "$1"; }
+}
 
 agmsg_update_command() {   # <skill dir>
-  local skill="${1%/}" name version tag=latest
+  local skill="${1%/}" name version tag=latest src=0
   name="${skill##*/}"
-  if agmsg_source_load "$skill"; then
+  agmsg_source_load "$skill" || src=$?
+  if [ "$src" -eq 2 ]; then agmsg_source_recovery "$skill"; return 0; fi
+  if [ "$src" -eq 0 ]; then
     [ "$name" = agmsg ] && name=""
     agmsg_source_command "${AGMSG_SRC_REPO:-}" "${AGMSG_SRC_COMMIT:-}" "--update${name:+ --cmd $name}"
     return 0

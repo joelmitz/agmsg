@@ -258,8 +258,9 @@ agmsg_codex_writable_roots_notice() {
     done
     if [ "$incomplete" -eq 1 ]; then
       # fork 専用: fork から入れたものには、npm ではなく同じ commit から入れ直す 1 行を出す。
-      if [ -f "$skill_dir/SOURCE" ] && [ -f "$skill_dir/scripts/lib/update-command.sh" ] &&
-         . "$skill_dir/scripts/lib/update-command.sh" && agmsg_source_load "$skill_dir"; then
+      # 記録が壊れているときは、その直し方になる（agmsg_update_command）。
+      if { [ -e "$skill_dir/SOURCE" ] || [ -L "$skill_dir/SOURCE" ]; } && [ -f "$skill_dir/scripts/lib/update-command.sh" ] &&
+         . "$skill_dir/scripts/lib/update-command.sh"; then
         printf "agmsg: Codex cannot write agmsg's data yet -- run this line once: %s\n" "$(agmsg_update_command "$skill_dir")"
         return 0
       fi

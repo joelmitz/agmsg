@@ -8,7 +8,11 @@
 # fork 専用: 導入元の記録（install-source.sh）を読む。ファイルが無ければ上流と同じ動きになる。
 # shellcheck source=install-source.sh
 [ ! -f "${BASH_SOURCE[0]%/*}/install-source.sh" ] || . "${BASH_SOURCE[0]%/*}/install-source.sh"
-command -v agmsg_source_load >/dev/null 2>&1 || { agmsg_source_load() { return 1; }; agmsg_source_newer_hint() { :; }; }
+# install-source.sh が無いとき: 記録も無ければ上流と同じ。記録があれば、読めないものとして扱う。
+command -v agmsg_source_load >/dev/null 2>&1 || {
+  agmsg_source_load() { [ -e "${1%/}/SOURCE" ] || [ -L "${1%/}/SOURCE" ] || return 1; return 2; }
+  agmsg_source_newer_hint() { :; }
+}
 
 # This install's backup locator: 16 hex characters, not a secret, kept in
 # run/duet-locator. It keys the folder, so two Duet containers of one project
@@ -87,7 +91,7 @@ agmsg_duet_setup_path() {
 
 # The agmsg version a setup script installs (its npx line), or nothing. No process.
 # fork 専用: fork の commit から入れるスクリプトなら <owner>/<name>@<40 桁の commit> を出し、
-# AGMSG_SETUP_SRC（repo commit 日時 版）にも入れる。npm の形では空にする。
+# AGMSG_SETUP_SRC（repo commit 日時 数 版）にも入れる。npm の形では空にする。
 AGMSG_SETUP_SRC=""
 agmsg_duet_setup_version() {   # <path>
   local line v
@@ -105,28 +109,62 @@ agmsg_duet_setup_version() {   # <path>
   done < "$1"
 }
 
+# fork 専用: AGMSG_SRC_*（今の導入）の commit が、スクリプトの commit（同じ repo で別の SHA）より
+# newer / older / apart（同じ数なので、どちらも相手の子孫ではない）/ unknown のどれか。
+# 子孫の commit 数は必ず大きいので、数があれば日時は見ない。日時は同じ秒にも、逆にもなる。
+# 数の無いもの（浅い clone からの導入）だけ日時で比べ、同じなら決めない。
+_agmsg_duet_commit_order() {   # <スクリプトの日時> <スクリプトの数>
+  local t="$1" n="$2" a b
+  if ! _agmsg_source_number_ok "$t" || [ -z "$t" ]; then t=0; fi
+  if ! _agmsg_source_number_ok "$n" || [ -z "$n" ]; then n=0; fi
+  if [ "$n" -gt 0 ] && [ "${AGMSG_SRC_COUNT:-0}" -gt 0 ]; then a="${AGMSG_SRC_COUNT:-0}"; b="$n"
+  elif [ "$t" -gt 0 ] && [ "${AGMSG_SRC_TIME:-0}" -gt 0 ] && [ "$t" -ne "${AGMSG_SRC_TIME:-0}" ]; then a="${AGMSG_SRC_TIME:-0}"; b="$t"
+  else echo unknown; return 0; fi
+  if [ "$a" -gt "$b" ]; then echo newer; elif [ "$a" -lt "$b" ]; then echo older; else echo apart; fi
+}
+
+# fork 専用: スクリプトが今の導入と別のものを入れるまま残っていれば、そのことと直し方（文の続き）。
+agmsg_duet_setup_kept_note() {   # <skill_dir>
+  local path now
+  agmsg_source_load "$1" || return 0
+  path="$(agmsg_duet_setup_path)"
+  now="$(agmsg_duet_setup_version "$path")"
+  [ -n "$now" ] && [ "$now" != "${AGMSG_SRC_REPO:-}@${AGMSG_SRC_COMMIT:-}" ] || return 0
+  printf ', not commit %s that runs here: it was kept because this commit is not known to be newer. A rebuild brings back the one in the script. If this commit is the one to keep, move %s aside and run  bash %s/scripts/host-setup.sh <team> <member>' "${AGMSG_SRC_COMMIT:-}" "$path" "${1%/}"
+}
+
 # Writes the setup script for <version> (and this install's name and locator).
 # Never moves it to an older version: a script that already installs a newer one is
 # kept. "latest" (a build that is not a published version) never replaces a script.
 # fork 専用: fork から入れたとき（SOURCE の記録があるとき）は、<version> ではなく記録の commit を
-# 入れるスクリプトを書く。新旧は、同じ repo の commit どうしなら commit の日時で、npm の版との間では
-# release で比べ、どちらの向きでも古いほうへは戻さない。
-# 0 = written or kept; 1 = the mount is missing or the write failed.
-agmsg_duet_write_setup() {   # <skill_dir> <version>
-  local sd="$1" v="$2" path old loc name cmd_flag="" tmp src=0 o_repo="" o_commit="" o_time="" o_release="" same=0
+# 入れるスクリプトを書く。npm の版との間では release で比べ、どちらの向きでも古いほうへは戻さない。
+# 同じ repo の commit どうしは _agmsg_duet_commit_order で比べ、新しいときだけ書く。古いとき、順番が
+# 分からないときは残す。履歴が分かれた commit と別の repo は、新旧では決まらないので、install.sh が
+# 導入を終えたとき（"installed"）だけ書き、host-setup.sh からは残す。
+# 記録が壊れているときは、npm の行も推測の行も書かず、今のスクリプトを残して 2 を返す。
+# 0 = written or kept; 1 = the mount is missing or the write failed; 2 = SOURCE is damaged.
+agmsg_duet_write_setup() {   # <skill_dir> <version> [installed]
+  local sd="$1" v="$2" why="${3:-}" path old loc name cmd_flag="" tmp src=0 rc=0 o_repo="" o_commit="" o_time="" o_count="" o_release="" same=0
   path="$(agmsg_duet_setup_path)"
   [ -d "${path%/*}" ] || return 1
-  agmsg_source_load "$sd" && src=1
+  agmsg_source_load "$sd" || rc=$?
+  case "$rc" in 0) src=1 ;; 2) return 2 ;; esac
   agmsg_duet_setup_version "$path" >/dev/null   # AGMSG_SETUP_SRC を今のシェルに入れる
-  [ -z "$AGMSG_SETUP_SRC" ] || read -r o_repo o_commit o_time o_release _ <<<"$AGMSG_SETUP_SRC"
+  [ -z "$AGMSG_SETUP_SRC" ] || read -r o_repo o_commit o_time o_count o_release _ <<<"$AGMSG_SETUP_SRC"
   old="$(agmsg_duet_setup_version "$path")"
   loc="$(agmsg_duet_locator "$sd" 2>/dev/null)" || loc=""
   if [ "$src" -eq 1 ]; then
     if [ -n "$o_repo" ]; then
-      case "$o_time" in ''|*[!0-9]*) o_time=0 ;; esac
-      if [ "$o_repo" = "${AGMSG_SRC_REPO:-}" ]; then
-        [ "$o_commit" != "${AGMSG_SRC_COMMIT:-}" ] || same=1
-        [ "$same" -eq 1 ] || [ "$o_time" -le "${AGMSG_SRC_TIME:-}" ] || return 0
+      # 頭の行が壊れたスクリプトは、どの commit も入れられないので書き直す。
+      if ! _agmsg_source_repo_ok "$o_repo" || ! _agmsg_source_commit_ok "$o_commit"; then :
+      elif [ "$o_repo" != "${AGMSG_SRC_REPO:-}" ]; then [ "$why" = installed ] || return 0
+      elif [ "$o_commit" = "${AGMSG_SRC_COMMIT:-}" ]; then same=1
+      else
+        case "$(_agmsg_duet_commit_order "$o_time" "$o_count")" in
+          newer) ;;
+          apart) [ "$why" = installed ] || return 0 ;;
+          *) return 0 ;;
+        esac
       fi
     elif [ -n "$old" ] && [ -n "${AGMSG_SRC_RELEASE:-}" ] && agmsg_version_newer "$old" "${AGMSG_SRC_RELEASE:-}"; then
       return 0
@@ -157,7 +195,7 @@ agmsg_duet_write_setup() {   # <skill_dir> <version>
   fi
   {
     echo '#!/bin/bash'
-    [ "$src" -eq 0 ] || echo "# agmsg-source: ${AGMSG_SRC_REPO:-} ${AGMSG_SRC_COMMIT:-} ${AGMSG_SRC_TIME:-} ${AGMSG_SRC_RELEASE:-}"
+    [ "$src" -eq 0 ] || echo "# agmsg-source: ${AGMSG_SRC_REPO:-} ${AGMSG_SRC_COMMIT:-} ${AGMSG_SRC_TIME:-0} ${AGMSG_SRC_COUNT:-0} ${AGMSG_SRC_RELEASE:-}"
     echo '# agmsg: reinstall and restore this agent after its environment is rebuilt.'
     echo '# Runs as the environment Setup script, or from the per-turn line (with --turn) when agmsg is missing.'
     echo 'command -v sqlite3 >/dev/null 2>&1 || { echo "agmsg setup: installing sqlite3"; apt-get update -qq && apt-get install -y -qq sqlite3; }'

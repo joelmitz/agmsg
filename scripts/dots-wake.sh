@@ -815,7 +815,10 @@ fi
 # fork 専用: 定期の指示は、自分が入れ直す commit を --source で渡す。今の導入と違えば（更新の
 # あと指示を直していなければ）、直すまで毎回 1 行出す。古いままだと、環境が消えたときに古い
 # commit が入り、新しい控えを読めない。
-if [ -n "$ARG_SOURCE" ] && agmsg_source_load "$SKILL_DIR" && [ "$ARG_SOURCE" != "${AGMSG_SRC_COMMIT:-}" ]; then
+_src=0; agmsg_source_load "$SKILL_DIR" || _src=$?
+if [ "$_src" -eq 2 ] && [ "$MODE" = wake ]; then
+  _say "source: this computer cannot tell which commit it runs, so your scheduled-check instruction cannot be checked against it. Tell your owner to have this run: $(agmsg_source_recovery "$SKILL_DIR"). Leave the instruction as it is. Then go on with the next line."
+elif [ "$_src" -eq 0 ] && [ -n "$ARG_SOURCE" ] && [ "$ARG_SOURCE" != "${AGMSG_SRC_COMMIT:-}" ]; then
   _say "source: your scheduled-check instruction names commit $ARG_SOURCE, but this computer runs ${AGMSG_SRC_COMMIT:-}. In that instruction put ${AGMSG_SRC_COMMIT:-} in place of $ARG_SOURCE everywhere (steps 2 and 3), and show it as saved; until then a reset would bring back an agmsg that cannot read your backup. Then go on with the next line."
 fi
 

@@ -27,6 +27,17 @@ setup_file() {
   printf '\n<!-- b -->\n' >> "$FIX/CHANGELOG.md"
   GIT_AUTHOR_DATE='2026-01-02T00:00:00Z' GIT_COMMITTER_DATE='2026-01-02T00:00:00Z' _g commit -q -a -m b
   COMMIT_B="$(_g rev-parse HEAD)"
+  # 日時では新旧が決まらない commit: Q は P と同じ秒の子、R も同じ秒の P の子（Q とは別の枝）、
+  # S は Q の子だが日時が P より前。
+  export COMMIT_P COMMIT_Q COMMIT_R COMMIT_S
+  _at() { printf '\n<!-- %s -->\n' "$2" >> "$FIX/CHANGELOG.md"; GIT_AUTHOR_DATE="$1" GIT_COMMITTER_DATE="$1" _g commit -q -a -m "$2"; _g rev-parse HEAD; }
+  _g checkout -q -b same
+  COMMIT_P="$(_at 2026-01-03T00:00:00Z p)"
+  COMMIT_Q="$(_at 2026-01-03T00:00:00Z q)"
+  COMMIT_S="$(_at 2025-12-01T00:00:00Z s)"
+  _g checkout -q -b apart "$COMMIT_P"
+  COMMIT_R="$(_at 2026-01-03T00:00:00Z r)"
+  _g checkout -q main
 }
 
 setup() {
@@ -354,10 +365,192 @@ _upload() {   # <backup の行>
   for bad in "repo=$FORK_REPO"$'\n'"commit=abc1234" "repo=a/b;id"$'\n'"commit=$COMMIT_A" "commit=$COMMIT_A"; do
     printf '%s\n' "$bad" > "$T/x/agmsg/SOURCE"
     run agmsg_source_load "$T/x/agmsg"
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 2 ]
   done
+  # 記録が無いこと（1）とは区別する。
+  rm "$T/x/agmsg/SOURCE"
+  run agmsg_source_load "$T/x/agmsg"
+  [ "$status" -eq 1 ]
   run agmsg_version_newer v1.11.0-rc.17-2-gabcdef0 v1.11.0-rc.12-547-gabcdef01
   [ "$status" -eq 1 ]
   agmsg_version_newer v1.11.0-rc.12-560-gabcdef0 v1.11.0-rc.12-547-g1234567
   agmsg_version_newer v1.11.0-rc.12-547-g1234567 1.11.0-rc.2
+}
+
+# <skill dir> の SOURCE を <形> に壊す
+_break_source() {   # <skill dir> <形>
+  local f="$1/SOURCE"
+  chmod u+rw "$f" 2>/dev/null || true
+  rm -rf "$f"
+  case "$2" in
+    empty) : > "$f" ;;
+    cut) printf 'repo=%s\ncommit=%s' "$FORK_REPO" "${COMMIT_A:0:20}" > "$f" ;;
+    no-repo) printf 'commit=%s\ncommitted=1\ncount=1\nrelease=1.0.0\n' "$COMMIT_A" > "$f" ;;
+    bad-repo) printf 'repo=a/b;id\ncommit=%s\n' "$COMMIT_A" > "$f" ;;
+    bad-time) printf 'repo=%s\ncommit=%s\ncommitted=x1\n' "$FORK_REPO" "$COMMIT_A" > "$f" ;;
+    bad-count) printf 'repo=%s\ncommit=%s\ncount=1234567890123456789\n' "$FORK_REPO" "$COMMIT_A" > "$f" ;;
+    bad-release) printf 'repo=%s\ncommit=%s\nrelease=1.0 $(id)\n' "$FORK_REPO" "$COMMIT_A" > "$f" ;;
+    trailing) printf 'repo=%s=\ncommit=%s\n' "$FORK_REPO" "$COMMIT_A" > "$f" ;;
+    dir) mkdir "$f" ;;
+    dangling) ln -s "$T/nowhere/SOURCE" "$f" ;;
+    unreadable) printf 'repo=%s\ncommit=%s\n' "$FORK_REPO" "$COMMIT_A" > "$f"; chmod 000 "$f" ;;
+  esac
+}
+
+_js_update() { node --input-type=module -e "const m = await import('file://$1/scripts/daemon/status.mjs'); console.log(m.installUpdateCommand('$1'))"; }
+
+@test "fork source: a damaged or unreadable record stops every update and repair text with the way to repair it, in the shell and in the daemon, never npm" {
+  _checkout "$COMMIT_A" "$T/a"
+  run bash "$T/a/install.sh" --cmd agmsg-side
+  [ "$status" -eq 0 ]
+  local s="$HOME/.agents/skills/agmsg-side" kind want arg
+  mkdir -p "$HOME/.codex"
+  want="bash install.sh --update --cmd agmsg-side in a clone of the GitHub repository this install came from"
+  for kind in empty cut no-repo bad-repo bad-time bad-count bad-release trailing dir dangling unreadable; do
+    # root は権限の無いファイルも読めるので、root のときは確かめられない。
+    [ "$kind" != unreadable ] || [ "$(id -u)" -ne 0 ] || continue
+    _break_source "$s" "$kind"; echo "形: $kind"
+    printf '[sandbox_workspace_write]\nwritable_roots = ["/x"]\n' > "$HOME/.codex/config.toml"
+    # どの形でも stdout には実行する行を出さず、3 で終わる。--newer-only だけは何も言わない。
+    for arg in '' --newest --newer-only; do
+      run bash -c 'bash "$1/scripts/update-command.sh" $2 2>/dev/null' _ "$s" "$arg"
+      [ "$status" -eq 3 ]; [ -z "$output" ]
+      run bash "$s/scripts/update-command.sh" $arg
+      if [ "$arg" = --newer-only ]; then [ -z "$output" ]; else grep -Fq "$want" <<<"$output"; fi
+      _no_npm "$output"
+    done
+    run bash -c '. "$1/scripts/lib/update-command.sh"; agmsg_update_command "$1"' _ "$s"
+    grep -Fq "$want" <<<"$output"; grep -Fq "$s/SOURCE is damaged or cannot be read" <<<"$output"
+    [ "$(_js_update "$s")" = "$output" ]
+    _no_npm "$output"
+    run bash -c '. "$1/scripts/lib/update-command.sh"; agmsg_source_update_note "$1"' _ "$s"
+    [ "$status" -eq 0 ]; grep -Fq "$want" <<<"$output"
+    run bash "$s/scripts/agmsg" install
+    [ "$status" -eq 2 ]; grep -Fq "$want" <<<"$output"; _no_npm "$output"
+    run bash -c '. "$1/scripts/lib/daemon-state.sh"; _AGMSG_DAEMON_ROOT="$1" AGMSGD_HEALTH=down AGMSGD_REASON="digest verification failed"; agmsg_daemon_recovery_text' _ "$s"
+    grep -Fq "$want" <<<"$output"; _no_npm "$output"
+    run bash -c '. "$1/scripts/lib/codex-config.sh"; . "$1/scripts/lib/state-root.sh"; agmsg_codex_writable_roots_notice "$1"' _ "$s"
+    grep -Fq "$want" <<<"$output"; _no_npm "$output"
+    # 直し方のとおり、導入元の clone で install.sh を動かすと直る（重いので、置き換えにくい形だけ）。
+    case "$kind" in cut|dir|dangling)
+      run bash -c 'cd "$1" && bash install.sh --update --cmd agmsg-side' _ "$T/a"
+      [ "$status" -eq 0 ]
+      grep -Fxq "commit=$COMMIT_A" "$s/SOURCE"
+      grep -Fq "( c=$COMMIT_A; " <<<"$(bash "$s/scripts/update-command.sh")" ;;
+    esac
+  done
+  # 部品（install-source.sh）ごと無くなっていても、記録があれば npm には戻らない。
+  rm "$s/scripts/lib/install-source.sh"
+  run bash "$s/scripts/update-command.sh"
+  [ "$status" -eq 3 ]; _no_npm "$output"
+  # 記録の無い導入は、今までどおり npm の行を出す。
+  chmod u+rw "$s/SOURCE" 2>/dev/null || true; rm -rf "$s/SOURCE"
+  cp "$REPO_ROOT/scripts/lib/install-source.sh" "$s/scripts/lib/"
+  echo 1.10.2 > "$s/VERSION"
+  run bash "$s/scripts/update-command.sh"
+  [ "$status" -eq 0 ]; [ "$output" = "npx -y agmsg@latest install --update --cmd agmsg-side" ]
+  [ "$(_js_update "$s")" = "$output" ]
+}
+
+@test "fork source: with a damaged record, Duet's and a Dot's setup stop, keep the setup script and say how to repair it; the repair sets them up again" {
+  export CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef
+  _checkout "$COMMIT_A" "$T/a"
+  run bash "$T/a/install.sh" --terminal claude-code-remote
+  [ "$status" -eq 0 ]
+  local before kind; before="$(_tree_sum "$T/mnt")"
+  for kind in empty bad-repo dir; do
+    _break_source "$SK" "$kind"
+    run bash "$SK/scripts/host-setup.sh" my-agents duet
+    [ "$status" -eq 1 ]
+    grep -Fq "failed: nothing was set up" <<<"$output"
+    grep -Fq "bash install.sh --update in a clone of the GitHub repository" <<<"$output"
+    _no_npm "$output"
+    run bash -c '. "$1/scripts/lib/duet-backup.sh"; agmsg_duet_write_setup "$1" 99.0.0 installed' _ "$SK"
+    [ "$status" -eq 2 ]
+    [ "$(_tree_sum "$T/mnt")" = "$before" ]
+  done
+  # スクリプトがまだ無いときも、npm の行では作らない。
+  rm "$AGMSG_DUET_SETUP_PATH"
+  run bash "$SK/scripts/host-setup.sh" my-agents duet
+  [ "$status" -eq 1 ]
+  [ ! -e "$AGMSG_DUET_SETUP_PATH" ]
+  run bash "$T/a/install.sh" --update --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq "( c=$COMMIT_A; " "$AGMSG_DUET_SETUP_PATH"
+  # dots
+  unset CLAUDE_CODE_REMOTE CLAUDE_CODE_SESSION_ID
+  bash "$SK/scripts/terminal-record.sh" set dots
+  _break_source "$SK" cut
+  run bash "$SK/scripts/host-setup.sh" my-agents dots
+  [ "$status" -eq 1 ]
+  grep -Fq "bash install.sh --update in a clone of the GitHub repository" <<<"$output"
+  _no_npm "$output"
+  run _wake --locator 0123456789abcdef --state active --source "$COMMIT_A"
+  grep -q '^source: this computer cannot tell which commit it runs' <<<"$output"
+  _no_npm "$output"
+}
+
+@test "fork source: with equal or reversed commit times, Duet's setup script still follows every successful update and no older install moves it back" {
+  export CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef
+  local s="$AGMSG_DUET_SETUP_PATH" c
+  for c in P Q R S; do eval "_checkout \"\$COMMIT_$c\" \"\$T/$c\""; done
+  [ "$(git -C "$T/P" show -s --format=%ct)" = "$(git -C "$T/Q" show -s --format=%ct)" ]
+  [ "$(git -C "$T/S" show -s --format=%ct)" -lt "$(git -C "$T/P" show -s --format=%ct)" ]
+  _at_commit() { grep -Fq "( c=$1; " "$s" || { echo "$1 ではない: $(sed -n 2p "$s")"; return 1; }; }
+  run bash "$T/P/install.sh" --terminal claude-code-remote
+  [ "$status" -eq 0 ]; _at_commit "$COMMIT_P"
+  # 古い導入（P のまま残った別の HOME）を取っておく。
+  mkdir "$T/home-old"; cp -R "$HOME/." "$T/home-old/"
+  # 同じ秒の子へ更新すると、子を指す。
+  run bash "$T/Q/install.sh" --update --cmd agmsg
+  [ "$status" -eq 0 ]; _at_commit "$COMMIT_Q"
+  # 古い導入からの host-setup でも更新でも戻らず、残したことを言う。
+  run env HOME="$T/home-old" bash "$T/home-old/.agents/skills/agmsg/scripts/host-setup.sh" my-agents duet
+  _at_commit "$COMMIT_Q"
+  grep -Fq "not commit $COMMIT_P that runs here" <<<"$output"
+  run env HOME="$T/home-old" bash "$T/P/install.sh" --update --cmd agmsg
+  [ "$status" -eq 0 ]; _at_commit "$COMMIT_Q"
+  grep -Fq "still installs agmsg $FORK_REPO@$COMMIT_Q, not commit $COMMIT_P that runs here" <<<"$output"
+  # 途中で失敗した更新では変わらない。
+  rm "$SK/SOURCE"; mkdir -p "$SK/SOURCE/x"
+  run bash "$T/S/install.sh" --update --cmd agmsg
+  [ "$status" -ne 0 ]; _at_commit "$COMMIT_Q"
+  rm -r "$SK/SOURCE"
+  run bash "$T/S/install.sh" --update --cmd agmsg
+  [ "$status" -ne 0 ]; _at_commit "$COMMIT_Q"
+  local op; op="$(sed -n 's/^  operation_id: //p' <<<"$output")"
+  # 日時が前に戻った子孫への更新も、子孫を指す。そこから P や Q には戻らない。
+  run bash "$T/S/install.sh" --update --cmd agmsg --recover "$op"
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  _at_commit "$COMMIT_S"
+  run env HOME="$T/home-old" bash "$T/Q/install.sh" --update --cmd agmsg
+  [ "$status" -eq 0 ]; _at_commit "$COMMIT_S"
+}
+
+@test "fork source: commits on separate branches move the setup script only when an install finishes; an unknown order keeps it" {
+  local s="$AGMSG_DUET_SETUP_PATH" rel; rel="$(cat "$REPO_ROOT/VERSION")"
+  _src() {   # <名前> <repo> <commit> <日時> <数>
+    mkdir -p "$T/$1/agmsg/run"
+    printf 'repo=%s\ncommit=%s\ncommitted=%s\ncount=%s\nrelease=%s\n' "$2" "$3" "$4" "$5" "$rel" > "$T/$1/agmsg/SOURCE"
+  }
+  _w() { bash -c '. "$1"; agmsg_duet_write_setup "$2" latest "$3"' _ "$REPO_ROOT/scripts/lib/duet-backup.sh" "$T/$1/agmsg" "${2:-}"; }
+  _is() { grep -Fq "( c=$1; " "$s"; }
+  _src Q "$FORK_REPO" "$COMMIT_Q" 100 4; _src R "$FORK_REPO" "$COMMIT_R" 100 4
+  _src O other/agmsg "$COMMIT_A" 900 9
+  _w Q; _is "$COMMIT_Q"
+  # 同じ秒、同じ数の別の枝: 導入が終わったときだけ替わる。
+  _w R; _is "$COMMIT_Q"
+  _w R installed; _is "$COMMIT_R"
+  _w Q; _is "$COMMIT_R"
+  # 別の repo も同じ。
+  _w O; _is "$COMMIT_R"
+  _w O installed; _is "$COMMIT_A"
+  _w R; _is "$COMMIT_A"
+  _w R installed; _is "$COMMIT_R"
+  # 数の分からないもの（浅い clone）: 日時が新しいときだけ替わり、同じ秒なら残す。
+  _src Q "$FORK_REPO" "$COMMIT_Q" 100 0; _w Q installed; _is "$COMMIT_R"
+  _src Q "$FORK_REPO" "$COMMIT_Q" 101 0; _w Q; _is "$COMMIT_Q"
+  # 頭の行が壊れたスクリプトは書き直す。
+  sed "s/^# agmsg-source: .*/# agmsg-source: broken/" "$s" > "$s.x"; mv "$s.x" "$s"
+  _w R; _is "$COMMIT_R"
 }

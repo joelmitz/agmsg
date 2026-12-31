@@ -159,9 +159,12 @@ scripts below stay as they are.
 - **Installed from a GitHub fork（fork 専用）.** npm にない fork の版を入れたときは、npm の行では
   元に戻せない。`install.sh` は fork の checkout から動くと、導入元の repo と commit（40 桁）を
   `<skill dir>/SOURCE` に記録する。この記録があると、`agmsg-setup.sh` は npm の行の代わりに、
-  同じ commit を GitHub から取り、照合して入れる行になる。更新すると新しい commit に変わり、
-  古い commit には戻らない。取得や照合に失敗したら npm には切り替えず、控えも変えずに終わり、
-  次の回にやり直す。上流と npm から入れたときの動きは変わらない。npm の版から fork に替えた
+  同じ commit を GitHub から取り、照合して入れる行になる。更新が最後まで終わると新しい commit に
+  変わり、古い導入から操作しても戻らない。新旧は履歴の commit 数で比べる（日時は、数の分からない
+  浅い clone のときだけ使う）。新しいと言えない commit を入れたときはスクリプトを残し、そのことを
+  1 行で知らせる。`SOURCE` が壊れているか読めないときは、npm の行も推測の行も出さずに止まり、直し方
+  （導入元の clone で `install.sh --update` を動かす。`SOURCE` は書き直される）を出す。取得や
+  照合に失敗したら npm には切り替えず、控えも変えずに終わり、次の回にやり直す。上流と npm から入れたときの動きは変わらない。npm の版から fork に替えた
   あとは、控えの版が進むので、元の npm の版ではその控えを復元できない（新しい版の控えとして拒む）。
 - **Start over as a new machine.** Move the `.agmsg/<install name>/` folder
   aside, then run the install line again.

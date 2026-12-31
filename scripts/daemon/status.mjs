@@ -19,7 +19,7 @@
 //     table's own exit column.
 
 import { readPollTimeout } from './log.mjs';
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,25 +37,41 @@ const STARTING_STOPPING_GRACE_MS = 30_000;
 // updates from @latest; a prerelease names its own exact version, so a repair never moves it
 // to a release that lacks the parts of its line. A named install adds --cmd <name>.
 // fork 専用: GitHub の fork から入れたもの（<install>/SOURCE があるもの）は、npm ではなく同じ
-// commit から入れ直す 1 行にする。記録の形と文字列は scripts/lib/install-source.sh と同じ。
+// commit から入れ直す 1 行にする。記録が壊れているときは npm に戻さず、直し方を出す。記録の形と
+// 文字列は scripts/lib/install-source.sh と同じ。
 export function sourceInstallCommand(repo, commit, args) {
   return `( c=${commit}; d="$(mktemp -d)" || exit 1; trap 'rm -rf -- "$d"' EXIT; export GIT_TERMINAL_PROMPT=0; git clone -q https://github.com/${repo} "$d/agmsg" && { git -C "$d/agmsg" checkout -q --detach "$c" 2>/dev/null || { git -C "$d/agmsg" fetch -q origin "$c" && git -C "$d/agmsg" checkout -q --detach "$c"; }; } && [ "$(git -C "$d/agmsg" rev-parse HEAD)" = "$c" ] && bash "$d/agmsg/install.sh"${args ? ` ${args}` : ""} </dev/null )`;
 }
 
+// null = 記録が無い（上流か npm から入れた）。{ broken: true } = 記録はあるが、読めないか壊れている。
+// 壊れているかどうかの決まりは scripts/lib/install-source.sh の agmsg_source_load と同じにする。
 function readInstallSource(installRoot) {
+  const file = join(installRoot, "SOURCE");
   let text;
-  try { text = readFileSync(join(installRoot, "SOURCE"), "utf8"); } catch { return null; }
-  const record = Object.fromEntries(text.split(/\r?\n/).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
-  const { repo = "", commit = "" } = record;
-  if (!/^[A-Za-z0-9._][A-Za-z0-9._-]*\/[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(repo) || repo.includes("..") || !/^[0-9a-f]{40}$/.test(commit)) return null;
+  try { text = readFileSync(file, "utf8"); } catch (error) {
+    // 行き先の無い symlink も ENOENT になる。link があるなら「無い」ではない。
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") { try { lstatSync(file); } catch { return null; } }
+    return { broken: true };
+  }
+  const record = Object.fromEntries(text.replaceAll("\0", "").split(/\r?\n/).filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  const { repo = "", commit = "", committed = "", count = "", release = "" } = record;
+  const repoOk = /^[A-Za-z0-9._][A-Za-z0-9._-]*\/[A-Za-z0-9._][A-Za-z0-9._-]*$/.test(repo) && !repo.includes("..");
+  if (!repoOk || !/^[0-9a-f]{40}$/.test(commit) || ![committed, count].every((n) => /^[0-9]{0,18}$/.test(n)) || !/^[0-9A-Za-z.-]*$/.test(release)) return { broken: true };
   return { repo, commit };
+}
+
+// 記録が壊れているときの直し方。scripts/lib/install-source.sh の agmsg_source_recovery と同じ文字列。
+function sourceRecovery(skill, args) {
+  return `bash install.sh ${args} in a clone of the GitHub repository this install came from, with the commit its owner names checked out (${skill}/SOURCE is damaged or cannot be read, so the repository and the commit cannot be named here; that run writes the file again)`;
 }
 
 export function installUpdateCommand(installRoot) {
   const source = readInstallSource(installRoot);
   if (source) {
-    const cmd = String(installRoot || "").replace(/\/+$/, "").split("/").pop();
-    return sourceInstallCommand(source.repo, source.commit, `--update${cmd && cmd !== "agmsg" ? ` --cmd ${cmd}` : ""}`);
+    const skill = String(installRoot || "").replace(/\/+$/, "");
+    const cmd = skill.split("/").pop();
+    const args = `--update${cmd && cmd !== "agmsg" ? ` --cmd ${cmd}` : ""}`;
+    return source.broken ? sourceRecovery(skill, args) : sourceInstallCommand(source.repo, source.commit, args);
   }
   let tag = "latest";
   try {

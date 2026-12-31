@@ -52,6 +52,8 @@ Library tools, by path.
 - `source: your scheduled-check instruction names commit <old> …`（fork 専用）。GitHub の fork から
   入れた Dot だけに出る。定期の指示は、環境が消えたときに入れ直す commit を手順 2 に、同じ commit を
   手順 3 の `--source` に持つ。更新のあと指示を直していない間、次の行の前に毎回これが出る。
+  導入元の記録（`SOURCE`）が壊れているときは `source: this computer cannot tell which commit it runs …`
+  になり、直し方を出す。その間 `host-setup.sh` は、指示を出さずに止まる。
 
 Commands that change what a bundle holds (`join`, `connect`, `pull`, `rename`,
 `leave`, key changes, a queued send) end by asking `dots-wake.sh --after-change`
