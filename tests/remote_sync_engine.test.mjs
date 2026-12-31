@@ -45,6 +45,7 @@ import {
   storageDriverExitGraceMs,
   exportAgeHandoff,
   exportAgeSnapshot,
+  heldAgeState,
   isRetryable,
   initialAgeSnapshot,
   isRefusal,
@@ -70,6 +71,9 @@ import {
   rosterDriver,
   selectWriteProfile,
   setEndpoint,
+  startRoundTripDeadline,
+  stopRoundTripDeadline,
+  expireRoundTrip,
   stage2ReadStateSupported,
   stage1ResyncSupported,
   validateAckMapping,
@@ -86,6 +90,8 @@ import {
   validateResyncStatus,
   verifyAgeSnapshot,
   verifyAgeHandoff,
+  refusalDetail,
+  truncateAtWord,
   EXIT_SYNC_CONFIG_MISSING,
 } from "../scripts/internal/remote-sync.mjs";
 
@@ -235,6 +241,18 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     ].join("\n"));
     await writeFile(join(keyDir, `${oldKeyId}.key`), `${identity}\n`, { mode: 0o600 });
     await writeFile(join(keyDir, `${newKeyId}.key`), `${identity}\n`, { mode: 0o600 });
+    // A pull has the imported key files before configure persists the chain.
+    const importing = JSON.parse(await readFile(join(teamDir, "config.json"), "utf8"));
+    importing.remote_key.current = importing.remote_key.epochs[0];
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(importing), authorityFileOptions);
+    assert.deepEqual(await heldAgeState("demo"), {
+      epoch: 2, snapshot_sha256: null, source: "keys",
+    });
+    await unlink(join(keyDir, `${newKeyId}.key`));
+    assert.equal((await heldAgeState("demo")).epoch, 1);
+    await writeFile(join(keyDir, `${newKeyId}.key`), `${identity}\n`, { mode: 0o600 });
+    importing.remote_key.current = localEpoch;
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(importing), authorityFileOptions);
     const snapshot = nextLocalAgeSnapshot(rotationConfig, teamConfig, rotation);
     assert.equal(snapshot.epoch_revision, "1");
     assert.equal(snapshot.writer_generation, "1");
@@ -252,11 +270,30 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     assert.equal(stored.age_v1.epoch_snapshots.length, 2);
     assert.equal(stored.age_v1.epoch_snapshots.at(-1).epoch_revision, "1");
     assert.equal(stored.age_v1.checkpoint.snapshot_sha256, ageSnapshotDigest(snapshot));
+    assert.deepEqual(await heldAgeState("demo"), {
+      epoch: 2, snapshot_sha256: ageSnapshotDigest(snapshot), source: "chain",
+    });
     const exportedPath = join(root, "exported-age-snapshot.json");
     await exportAgeSnapshot({ team: "demo", out: exportedPath });
     const exported = JSON.parse(await readFile(exportedPath, "utf8"));
     assert.equal(exported.epoch_revision, "1");
     assert.equal(exported.history.length, 2);
+    const stagedTeamConfig = JSON.parse(await readFile(join(teamDir, "config.json"), "utf8"));
+    stagedTeamConfig.remote_key.epochs.push(laterEpoch);
+    await writeFile(join(teamDir, "config.json"), JSON.stringify(stagedTeamConfig), authorityFileOptions);
+    // A staged or announced rotation must be stated without exporting its unconfirmed identity.
+    await writeFile(join(teamDir, "roster.jsonl"), JSON.stringify({ type: "key_rotated", epoch: "2" }) + "\n", { flag: "a" });
+    const warnings = [];
+    const stderrWrite = process.stderr.write;
+    const pendingHandoffPath = join(root, "pending-age-handoff.json");
+    try {
+      process.stderr.write = chunk => { warnings.push(String(chunk)); return true; };
+      await exportAgeHandoff({ team: "demo", out: pendingHandoffPath });
+    } finally { process.stderr.write = stderrWrite; }
+    assert.match(warnings.join(""), /key change.*not finished.*older keys only/su);
+    const pendingHandoff = JSON.parse(await readFile(pendingHandoffPath, "utf8"));
+    assert.deepEqual(pendingHandoff.snapshots, stored.age_v1.epoch_snapshots);
+    assert.deepEqual(pendingHandoff.identities.map(entry => entry.key_id), [oldKeyId, newKeyId]);
     const handoffPath = join(root, "age-handoff.json");
     await exportAgeHandoff({ team: "demo", out: handoffPath });
     const handoff = JSON.parse(await readFile(handoffPath, "utf8"));
@@ -268,6 +305,26 @@ test("a rotator provisions its confirmed snapshot at the server boundary", async
     assert.equal(extracted.snapshot_sha256, ageSnapshotDigest(snapshot));
     assert.equal(extracted.snapshot_paths.length, 2);
     assert.equal(extracted.identities.length, 2);
+    const unchanged = await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths });
+    assert.equal(unchanged.key_material_changed, false);
+    const heldIdentity = stored.age_v1.identity_files[oldKeyId];
+    await rename(heldIdentity, `${heldIdentity}.held`);
+    try {
+      const restored = await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths });
+      assert.equal(restored.key_material_changed, true);
+      await writeFile(heldIdentity, "damaged identity\n", { mode: 0o600 });
+      assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+      const { jsGenerateIdentity } = await import("../scripts/internal/age-lib.mjs");
+      await writeFile(heldIdentity, `${(await jsGenerateIdentity()).identity}\n`, { mode: 0o600 });
+      assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+    } finally {
+      await rm(heldIdentity, { force: true });
+      await rename(`${heldIdentity}.held`, heldIdentity);
+    }
+    const storedPath = join(root, "store", "remote-sync", "demo.json");
+    await writeFile(storedPath, "damaged configuration");
+    assert.equal((await verifyAgeSnapshot({ team: "demo", "age-snapshot": extracted.snapshot_paths })).key_material_changed, true);
+    await writeFile(storedPath, JSON.stringify(stored));
     const confirmedStored = structuredClone(stored);
     const rolledBack = structuredClone(confirmedStored);
     rolledBack.age_v1.epoch_snapshots = [initial];
@@ -1145,6 +1202,7 @@ test("unlock snapshot verification is canonical and bound to the pulled team", a
     assert.equal(result.snapshot_sha256, ageSnapshotDigest(snapshot));
     assert.equal(result.key_id, "epoch-initial");
     assert.equal(result.recipient, snapshot.history[0].recipients[0]);
+    assert.equal(result.key_material_changed, true);
     await writeFile(path, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
     await assert.rejects(verifyAgeSnapshot({
       team: "demo",
@@ -1161,6 +1219,7 @@ test("unlock snapshot verification is canonical and bound to the pulled team", a
       "age-snapshot": [path, nextPath] });
     assert.equal(rotated.epoch_revision, "1");
     assert.equal(rotated.snapshot_sha256, ageSnapshotDigest(next));
+    assert.equal(rotated.key_material_changed, true);
     await assert.rejects(verifyAgeSnapshot({ team: "demo",
       "age-snapshot": [nextPath, path] }), /missing revision/u);
   });
@@ -3973,6 +4032,17 @@ test("age configure extends a stored chain and activates its announced epoch", a
           server_instance_id: config.server_instance_id,
           remote_team_id: config.remote_team_id }), "",
       ].join("\n"));
+      // The REAL one-shot engine, on a host whose journal names epoch 1 and whose stored chain stops at epoch 0:
+      // it ends with the stated status 18 (so a fetch round can run the key step), and so does nothing else that
+      // ends this way (`reprocess` on the same store ends with 1).
+      const engine = join(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "internal", "remote-sync.mjs");
+      const ran = spawnSync(process.execPath, [engine, "once", "--team", "demo", "--max-seconds", "5"],
+        { encoding: "utf8", env: { ...process.env } });
+      assert.equal(ran.status, 18, ran.stderr);
+      assert.match(ran.stderr, /import its authority-confirmed epoch snapshot/u);
+      const other = spawnSync(process.execPath, [engine, "reprocess", "--team", "demo"],
+        { encoding: "utf8", env: { ...process.env } });
+      assert.equal(other.status, 1, other.stderr);
       await configure({ team: "demo", server: "https://sync.example",
         "team-id": config.remote_team_id, "minimum-security": "e2ee-required",
         cipher: "age-v1", "age-snapshot": [ageSnapshot0Path, ageSnapshot1Path],
@@ -4432,6 +4502,338 @@ const idleDrivers = (overrides = {}) => ({
 });
 
 const rosterPaths = ["/conn/teams/t/config.json", "/conn/teams/t/roster.jsonl"];
+
+test("cycle: a read mark exhausted on every retry does not fail the round; the push already sealed is still reported", async () => {
+  const events = [];
+  const readStateError = Object.assign(new TypeError("fetch failed", { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) }),
+    { stage: "request sent", tries: 3 });
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      extra: { ...idleDrivers(), eventCall: async (name, fields) => { events.push({ name, fields }); },
+        readStateCycleCall: async () => { throw readStateError; } },
+    }));
+  assert.equal(result.hadActivity, false, "no push, no pull -- the exhausted read mark is the only thing that failed");
+  const incomplete = events.find((e) => e.name === "read-state.incomplete");
+  assert.ok(incomplete, "the failure is reported, not silently dropped");
+  assert.match(incomplete.fields.reason, /request sent, 3 tries/u);
+});
+
+test("cycle: a read mark exhausted on every connection cut IS resent by the next round, with a real (not stubbed) read-state step, and the server has it once that goes through", async () => {
+  // readStateCycleCall is NOT overridden here -- the real readStateCycle runs, re-deriving what
+  // to send from local state each time, so this proves the property that actually matters: the
+  // SAME member/frontier is sent again by the next cycle, not something cycle() itself has to
+  // remember.
+  const member = { member_id: "018f3f7e-0000-7000-8000-000000000010", name: "masa-claude" };
+  const caps = { protocol_version: 1, server_instance_id: config.server_instance_id,
+    team_id: config.remote_team_id, team_name: "demo", min_available_seq: "0", current_seq: "0",
+    next_sequence_boundary: "1", accepted_envelope_versions: [1], write_allowed_ciphers: ["none"],
+    policy_revision: "0", effective_from_seq: "1", max_blob_bytes: "1048576",
+    policy_history: [{ policy_revision: "0", effective_from_seq: "1",
+      accepted_envelope_versions: [1], write_allowed_ciphers: ["none"] }] };
+  const readSyncBodies = [];
+  let readSyncAttempt = 0;
+  const makeDeps = () => ({
+    healthCall: async () => ({ server_instance_id: config.server_instance_id, team_id: config.remote_team_id }),
+    driverCall: async (operation) => {
+      if (operation === "capabilities") return [{ type: "sync_driver_capabilities",
+        capabilities: ["stage1-sync", "stage2-read-state"] }];
+      if (operation === "prepare") return [{ type: "sync_state", driver_generation: "g",
+        transport_cursor: "0", db_path: "/db/messages.db" }];
+      if (operation === "apply") return [{ type: "sync_apply_result", transport_cursor: "0", corrupt_count: 0 }];
+      if (operation === "reconcile") return [];
+      if (operation === "read-prepare") return [{ type: "sync_read_frontier",
+        member_id: member.member_id, server_seq: "0" }];
+      if (operation === "read-apply") return [{ type: "sync_read_apply_result",
+        min_available_seq: "0", member_count: 1 }];
+      throw new Error(`unexpected driver operation ${operation}`);
+    },
+    rosterDriverCall: async (operation) => operation === "prepare"
+      ? [{ type: "roster_sync_state", transport_cursor: "0" }] : [],
+    requestCall: async (_cfg, path, init) => {
+      if (path === "/v1/capabilities") return caps;
+      if (path === "/v1/members") return { protocol_version: 1,
+        server_instance_id: config.server_instance_id, team_id: config.remote_team_id,
+        min_available_seq: "0", members_revision: "0",
+        members: [{ ...member, registrations: [] }] };
+      if (path.startsWith("/v1/messages?after=")) return { messages: [], next_after: "0", has_more: false };
+      if (path === "/v1/read-state/sync" && init?.method === "POST") {
+        readSyncAttempt += 1;
+        readSyncBodies.push(JSON.parse(init.body));
+        if (readSyncAttempt === 1) {
+          throw Object.assign(new TypeError("fetch failed",
+            { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) }),
+            { stage: "request sent", tries: 3 });
+        }
+        return { protocol_version: 1, server_instance_id: config.server_instance_id,
+          team_id: config.remote_team_id, min_available_seq: "0", current_seq: "0",
+          items: [{ kind: "frontier", member_id: member.member_id, server_seq: "0" }],
+          next_page_after: null, has_more: false };
+      }
+      throw new Error(`unexpected request ${path}`);
+    },
+    evaluateCall: async () => ({ status: "imported", policy_revision: "0", local_security_revision: "0" }),
+    logApplyCall: async () => {}, eventCall: async () => {},
+    localStoreFingerprintCall: async (paths) => paths.join("|"),
+    clockCall: () => 1000,
+    localAgentsCall: async () => [],
+    rosterNoticeMemo: new Map(),
+  });
+  const first = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, makeDeps());
+  assert.equal(readSyncAttempt, 1, "the first round's read mark was attempted once, and cut");
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: first.checkpoint, watchPaths: first.watchPaths }, makeDeps());
+  assert.equal(readSyncAttempt, 2, "the next round tries the read-state step again on its own, and this time it lands");
+  assert.deepEqual(readSyncBodies[0].updates, readSyncBodies[1].updates,
+    "the second round sends the exact same member/frontier update the first round never got an answer for");
+});
+
+test("cycle: a server refusal (403) at the read-state step still fails the round, exactly as before", async () => {
+  await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      extra: { ...idleDrivers(), readStateCycleCall: async () => {
+        throw Object.assign(new Error("HTTP 403 forbidden"), { status: 403 });
+      } },
+    })), /HTTP 403 forbidden/u);
+});
+
+test("cycle: a binding-mismatch/validation failure at the read-state step still fails the round, exactly as before", async () => {
+  await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      extra: { ...idleDrivers(), readStateCycleCall: async () => {
+        throw new Error("read-state page's server_instance_id does not match this binding");
+      } },
+    })), /does not match this binding/u);
+});
+
+// The bound is read in two places that must not be mixed up. Before the end of the mail was read, an
+// expired bound is still the round's timeout. After it (everything pulled is stored), only this machine's
+// read mark is owed: it goes with the next round and the round is a success. (The earlier rule, "an
+// expired bound always rethrows from the read-state round", was narrowed on purpose.)
+const resetExpiredBound = () => { startRoundTripDeadline(null); stopRoundTripDeadline(); };
+
+test("cycle: a bound that runs out before the end of the mail was read still rethrows (the round's timeout)", async () => {
+  startRoundTripDeadline(1);
+  try {
+    expireRoundTrip("test bound");
+    const base = idleCycleBaseDeps();
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({
+        extra: { ...idleDrivers(), requestCall: async (cfg, path, init) => {
+          if (path.startsWith("/v1/messages?after=")) throw Object.assign(new Error("fetch failed"), { stage: "request sent", tries: 1 });
+          return base.requestCall(cfg, path, init);
+        } },
+      })), /fetch failed/u);
+  } finally {
+    // stopRoundTripDeadline clears the controller but not `expired` (by design, for a round that
+    // is still open to be read after it ends); starting and immediately stopping a fresh one
+    // resets it, so this test does not leave a stuck-expired round for the tests that run after it.
+    resetExpiredBound();
+  }
+});
+
+test("cycle: an expired bound does not hide a decision: an HTTP answer, a binding or a validation error still fail the round", async () => {
+  const failures = [
+    Object.assign(new Error("HTTP 503 unavailable"), { status: 503, tries: 1 }),
+    Object.assign(new Error("HTTP 403 forbidden"), { status: 403, tries: 1 }),
+    new Error("read-state page's server_instance_id does not match this binding"),
+    new Error("the storage driver said no"),
+    // the real binding-mismatch shape of a request (no status, a reply status and the try count), and a
+    // success answer whose binding check failed
+    Object.assign(new Error("server binding mismatch"), { code: "binding-mismatch", replyStatus: 403, replyCode: "forbidden", tries: 1 }),
+    Object.assign(new Error("response binding does not match this team"), { code: "binding-mismatch", tries: 1 }),
+    // a proxy that answered, and a certificate the machine refused: no HTTP status, but a decision
+    Object.assign(new TypeError("fetch failed: the proxy refused to open a tunnel (proxy answered 407)"),
+      { code: "ERR_PROXY_TUNNEL", proxyStatus: 407, tries: 1, stage: "request sent" }),
+    Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("unable to verify the first certificate"), { code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" }), tries: 1 }),
+  ];
+  for (const failure of failures) {
+    startRoundTripDeadline(1);
+    try {
+      expireRoundTrip("test bound");
+      await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+        idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { throw failure; } } })),
+      (error) => error === failure, failure.message);
+    } finally {
+      resetExpiredBound();
+    }
+  }
+});
+
+test("cycle: a connection cut in the read-state round that is not the bound's own is not reported as owed to the bound", async () => {
+  const events = [];
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({
+      extra: { ...idleDrivers(), eventCall: async (name, data) => { events.push([name, data]); },
+        readStateCycleCall: async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }); } },
+    }));
+  assert.ok(result);
+  assert.equal(result.readStateOwed, undefined, "no bound ran out, so the caller must not say it did");
+  assert.equal(events.filter(([name]) => name === "read-state.incomplete").length, 1);
+});
+
+test("cycle: a bound that runs out in the read-state round after the end of the mail is a success; the read mark is owed to the next round", async () => {
+  const events = [];
+  let readStateRounds = 0;
+  startRoundTripDeadline(1);
+  try {
+    expireRoundTrip("test bound");
+    const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({
+        extra: { ...idleDrivers(), eventCall: async (name, data) => { events.push([name, data]); },
+          readStateCycleCall: async () => {
+            readStateRounds += 1;
+            throw Object.assign(new Error("test bound"), { stage: "request sent", tries: 1 });
+          } },
+      }));
+    assert.ok(result, "the round ended with its result, not an error");
+    assert.equal(result.readStateOwed, true, "the result says the read mark is owed to the next round");
+    assert.equal(readStateRounds, 1);
+    assert.deepEqual(events.filter(([name]) => name === "read-state.incomplete").map(([, data]) => data.reason), ["round-trip-bound"]);
+  } finally {
+    resetExpiredBound();
+  }
+  // The next round (a bound that does not run out) asks for the read mark again.
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { readStateRounds += 1; } } }));
+  assert.equal(readStateRounds, 2, "the read-state round runs again on the next round");
+});
+
+// A driver call refused at the round trip's own deadline starts nothing and holds nothing. The
+// timer has not fired yet when the clock check runs (the event loop was busy), so the round trip
+// is not marked expired: the refusal itself carries the mark.
+const refusalAtOwnDeadline = async (callerDeadline) => {
+  startRoundTripDeadline(0.03);
+  const until = Date.now() + 60;
+  while (Date.now() < until) { /* hold the event loop so the round trip's timer cannot run */ }
+  const previous = process.env.AGMSG_SYNC_DRIVER;
+  process.env.AGMSG_SYNC_DRIVER = "/nonexistent/never-started";
+  try {
+    return await driver("read-apply", { ...config }, [], [], {
+      eventCall: async () => {}, ...(callerDeadline === undefined ? {} : { deadlineAt: callerDeadline }),
+    }).then(() => null, (error) => error);
+  } finally {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_DRIVER; else process.env.AGMSG_SYNC_DRIVER = previous;
+    resetExpiredBound();
+  }
+};
+
+test("driver: a call refused at the round trip's own deadline is storage-busy and carries the bound's mark", async () => {
+  const error = await refusalAtOwnDeadline();
+  assert.equal(error?.code, "storage-busy");
+  assert.match(error.message, /did not come free before this command's deadline; nothing was started/u);
+  assert.equal(error.roundTripBoundRefusal, true);
+});
+
+test("driver: the same refusal at a deadline a caller passed in carries no mark", async () => {
+  const error = await refusalAtOwnDeadline(Date.now() - 1);
+  assert.equal(error?.code, "storage-busy");
+  assert.equal(error.roundTripBoundRefusal, undefined);
+});
+
+test("driver: a store that answered busy once and then ran past the round trip's deadline in the retry sleep is not marked", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agmsg-bound-busy-"));
+  const previous = process.env.AGMSG_SYNC_DRIVER;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.AGMSG_SYNC_DRIVER; else process.env.AGMSG_SYNC_DRIVER = previous;
+    resetExpiredBound();
+    if (!root.startsWith(tmpdir())) throw new Error("unsafe test root");
+    await rm(root, { recursive: true, force: true });
+  });
+  // exits busy (11) on the first call only
+  const script = join(root, "busy-once.sh");
+  await writeFile(script, [
+    "#!/usr/bin/env bash", "cat > /dev/null", `flag="${root}/ran"`,
+    'if [ ! -e "$flag" ]; then : > "$flag"; echo "store is busy" >&2; exit ' + STORAGE_BUSY_EXIT + "; fi",
+    "exit 0", ""].join("\n"));
+  await chmod(script, 0o755);
+  process.env.AGMSG_SYNC_DRIVER = script;
+  startRoundTripDeadline(1.5);
+  const error = await driver("read-apply", { ...config }, [], [], {
+    eventCall: async () => {},
+    // the sleep before the retry takes the clock past the round trip's own deadline, with its timer still unfired
+    sleepCall: async () => { const until = Date.now() + 1600; while (Date.now() < until) { /* hold the loop */ } },
+  }).then(() => null, (e) => e);
+  assert.equal(error?.code, "storage-busy");
+  assert.match(error.message, /did not come free before this command's deadline; nothing was started/u);
+  assert.equal(error.roundTripBoundRefusal, undefined, "the driver did start and answered busy: that is a held store, not the bound");
+});
+
+test("cycle: a marked refusal in the pull step (applying a pulled message) still fails the round", async () => {
+  const refusal = Object.assign(new Error("storage sync apply for team 't': the store did not come free before this command's deadline; nothing was started"),
+    { code: "storage-busy", retryable: true, roundTripBoundRefusal: true });
+  const deps = idleCycleBaseDeps({
+    extra: { ...idleDrivers(), driverCall: async (operation, ...rest) => {
+      if (operation === "apply") throw refusal;
+      return idleDrivers().driverCall(operation, ...rest);
+    } },
+  });
+  const baseRequest = deps.requestCall;
+  deps.requestCall = async (cfg, path, init) => {
+    if (path.startsWith("/v1/messages?after=")) {
+      return { messages: [{ id: "550e8400-e29b-41d4-a716-446655440001", server_seq: "10", envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false };
+    }
+    return baseRequest(cfg, path, init);
+  };
+  deps.evaluateCall = async () => ({ status: "importable", policy_revision: "0", local_security_revision: "0", projection: { body: "x", created_at: "2026-12-24T00:00:00Z", from_agent: "a", to_agent: "b" } });
+  startRoundTripDeadline(5);
+  try {
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, deps),
+      (error) => error === refusal);
+  } finally {
+    resetExpiredBound();
+  }
+});
+
+test("cycle: the read answer's pages are cut by the bound after page 1 -- the round ends well, the rest is owed to the next round", async () => {
+  const events = [];
+  let pagesApplied = 0;
+  const pages = 3;
+  const refusal = Object.assign(new Error("storage sync read-apply for team 't': the store did not come free before this command's deadline; nothing was started"),
+    { code: "storage-busy", retryable: true, roundTripBoundRefusal: true });
+  startRoundTripDeadline(5);
+  try {
+    const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({
+        extra: { ...idleDrivers(), eventCall: async (name, data) => { events.push([name, data]); },
+          readStateCycleCall: async () => { pagesApplied += 1; throw refusal; } },
+      }));
+    assert.ok(result, "the round ended with its result, not an error");
+    assert.equal(result.readStateOwed, true);
+    assert.deepEqual(events.filter(([name]) => name === "read-state.incomplete").map(([, data]) => data.reason), ["round-trip-bound"]);
+    assert.equal(events.filter(([name]) => name === "fatal").length, 0);
+  } finally {
+    resetExpiredBound();
+  }
+  // The next round, with time left, applies what is left.
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+    idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { pagesApplied += pages; } } }));
+  assert.equal(pagesApplied, 1 + pages);
+});
+
+test("cycle: a storage-busy refusal without the bound's mark (a store really held, or a caller's own deadline) still fails the round", async () => {
+  const held = Object.assign(new Error("storage sync read-apply for team 't': store is busy -- the store did not come free before this command's deadline"),
+    { code: "storage-busy", retryable: true });
+  startRoundTripDeadline(5);
+  try {
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({ extra: { ...idleDrivers(), readStateCycleCall: async () => { throw held; } } })),
+    (error) => error === held);
+  } finally {
+    resetExpiredBound();
+  }
+});
+
+test("cycle: a marked refusal outside the read-state step (prepare) still fails the round", async () => {
+  const refusal = Object.assign(new Error("storage sync prepare for team 't': the store did not come free before this command's deadline; nothing was started"),
+    { code: "storage-busy", retryable: true, roundTripBoundRefusal: true });
+  startRoundTripDeadline(5);
+  try {
+    await assert.rejects(cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths },
+      idleCycleBaseDeps({ extra: { ...idleDrivers(), driverCall: async () => { throw refusal; } } })),
+    (error) => error === refusal);
+  } finally {
+    resetExpiredBound();
+  }
+});
 
 test("cycle: the first prepare cannot arm (no paths to fingerprint before it yet) and hands its reported paths on", async () => {
   const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: null },
@@ -6167,6 +6569,7 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
   const serverId = "018f3f7e-0000-7000-8000-000000000002";
   const originalWrite = process.stderr.write;
   let warned = "";
+  const events = [];
   process.stderr.write = (chunk) => { warned += chunk; return true; };
   try {
     const result = await pullBootstrap(
@@ -6183,7 +6586,7 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
         },
         rosterDriverCall: async () => { throw new Error("must not seed when the read failed"); },
         driverCall: async () => [{ type: "sync_apply_result" }],
-        eventCall: async () => {},
+        eventCall: async (name, fields) => { events.push([name, fields]); },
       },
     );
     assert.equal(result.imported, 0);
@@ -6192,6 +6595,54 @@ test("pull bootstrap warns and falls back to full replay when a snapshot read fa
   }
   assert.match(warned, /roster snapshot could not be read or verified/u);
   assert.match(warned, /full roster history is still on the server/u);
+  // The log keeps its record too, and makes no claim about a key: the field is left out.
+  const unread = events.find(([name]) => name === "pull.bootstrap.roster_snapshot_unread");
+  assert.ok(unread, "the unreadable snapshot is recorded in the log");
+  assert.equal("key_here" in unread[1], false);
+  assert.equal(unread[1].reason, "HTTP 503 unavailable");
+  assert.equal(unread[1].replaying_history, true);
+});
+
+test("pull bootstrap prints nothing about the roster snapshot when this computer simply has no key yet, and still records it and replays the history", async () => {
+  const teamId = "018f3f7e-0000-7000-8000-000000000001";
+  const serverId = "018f3f7e-0000-7000-8000-000000000002";
+  // A sealed snapshot this install has no identity for: openAge reports `pending_key` with
+  // "age identity is not installed" before it touches the ciphertext. The key arrives with the
+  // approval this pull is about to ask for, so this is the ordinary first pull, not a fault.
+  const envelope = { v: 1, cipher: "age-v1", key_id: "team-key-1", blob: "unused" };
+  const blob = Buffer.from(JSON.stringify(envelope), "utf8").toString("base64");
+  const originalWrite = process.stderr.write;
+  let written = "";
+  const events = [];
+  process.stderr.write = (chunk) => { written += chunk; return true; };
+  let result;
+  try {
+    result = await pullBootstrap(
+      { team: "clone", "team-id": teamId, endpoint: "http://127.0.0.1:8787" }, {
+        publicSnapshotCall: async () => ({
+          server_instance_id: serverId, team_id: teamId, team_name: "source",
+          min_available_seq: "0", features: ["roster-snapshot"],
+        }),
+        requestPublicCall: async (_config, path) => {
+          if (path === "/v1/roster-snapshot") return { sequence: "20", epoch: 0, blob };
+          return { messages: [], next_after: "0", has_more: false };
+        },
+        rosterDriverCall: async () => { throw new Error("the roster must not be written without the key"); },
+        driverCall: async () => [{ type: "sync_apply_result" }],
+        eventCall: async (name, fields) => { events.push([name, fields]); },
+      },
+    );
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.equal(result.imported, 0);
+  assert.doesNotMatch(written, /roster snapshot/u);
+  assert.doesNotMatch(written, /age identity/u);
+  const unread = events.find(([name]) => name === "pull.bootstrap.roster_snapshot_unread");
+  assert.ok(unread, "the log keeps its record");
+  assert.equal(unread[1].key_here, false);
+  assert.equal(unread[1].reason, "age identity is not installed");
+  assert.equal(unread[1].replaying_history, true);
 });
 
 test("pull bootstrap stops, not warns, when min_available_seq is 1 -- the row at sequence 1 is already gone, not merely a floor", async () => {
@@ -7178,6 +7629,94 @@ test("push stops at one message rather than splitting forever, and names it", as
   assert.equal(oversized[1].detail, "payload_too_large");
 });
 
+test("over_capacity: one push request, nothing split, nothing marked unsendable, and the round still succeeds", async () => {
+  const candidates = [bulkyCandidate(0, 64), bulkyCandidate(1, 64), bulkyCandidate(2, 64)];
+  const events = [];
+  let postAttempts = 0;
+  const harness = pushHarness(candidates, (messages) => {
+    postAttempts += 1;
+    assert.equal(messages.length, 3, "a storage refusal must not be read as a size refusal and split");
+    const error = new Error("HTTP 413 over_capacity");
+    error.status = 413;
+    error.body = { protocol_version: 1, server_instance_id: config.server_instance_id,
+      team_id: config.remote_team_id,
+      error: { code: "over_capacity", message: "The team holds 100 of 100 messages." } };
+    throw error;
+  });
+  harness.eventCall = async (name, payload) => { events.push([name, payload]); };
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000 }, harness);
+  assert.equal(postAttempts, 1, "exactly one push request this round, no halving");
+  assert.ok(events.find(([name]) => name === "push.storage-full"),
+    "a storage-full event is recorded");
+  assert.ok(!events.find(([name]) => name === "push.oversized"),
+    "a full account must not be read as a single oversized message");
+  assert.ok(!events.find(([name]) => name === "push.split"),
+    "a full account must not be split like a size refusal");
+  const refused = events.find(([name]) => name === "push.refused");
+  assert.ok(refused, "the refusal is recorded");
+  assert.equal(refused[1].reason, "over_capacity");
+  assert.equal(refused[1].detail, "The team holds 100 of 100 messages.");
+  // The round itself did not fail: pulling and read-state still ran.
+  assert.equal(result.hadActivity, false, "nothing was actually pushed or pulled this round");
+});
+
+test("over_capacity: once space frees, the same queued messages go out next round, each exactly once", async () => {
+  const candidates = [bulkyCandidate(0, 64), bulkyCandidate(1, 64), bulkyCandidate(2, 64)];
+  const seqCounter = { value: 0 };
+  let round = 0;
+  const seenEachRound = [];
+  const harness = pushHarness(candidates, (messages) => {
+    round += 1;
+    seenEachRound.push(messages.map((m) => m.id));
+    if (round === 1) {
+      const error = new Error("HTTP 413 over_capacity");
+      error.status = 413;
+      error.body = { protocol_version: 1, server_instance_id: config.server_instance_id,
+        team_id: config.remote_team_id, error: { code: "over_capacity", message: "Full." } };
+      throw error;
+    }
+    return ackAllFrom(seqCounter)(messages);
+  });
+  const first = await cycle(config, { pushLimit: 100, pullLimit: 1000 }, harness);
+  await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: first.checkpoint, watchPaths: first.watchPaths }, harness);
+  assert.equal(round, 2, "the refused round, then one more that actually lands");
+  assert.deepEqual(seenEachRound[0], candidates.map((c) => c.id),
+    "the first (refused) attempt carried all three queued messages");
+  assert.deepEqual(seenEachRound[1], candidates.map((c) => c.id),
+    "the next round sends the exact same three, not a re-split or a partial set");
+});
+
+test("over_capacity: a push refusal does not skip pulling someone else's message or sending the read mark in the same round", async () => {
+  const myCandidate = bulkyCandidate(0, 64);
+  let readStateCalls = 0;
+  const deps = idleCycleBaseDeps({
+    extra: {
+      ...idleDrivers({ candidates: [myCandidate] }),
+      readStateCycleCall: async () => { readStateCalls += 1; },
+    },
+  });
+  const baseRequest = deps.requestCall;
+  deps.requestCall = async (cfg, path, init) => {
+    if (path === "/v1/messages" && init?.method === "POST") {
+      const error = new Error("HTTP 413 over_capacity");
+      error.status = 413;
+      error.body = { protocol_version: 1, server_instance_id: config.server_instance_id,
+        team_id: config.remote_team_id, error: { code: "over_capacity", message: "Full." } };
+      throw error;
+    }
+    if (path.startsWith("/v1/messages?after=")) {
+      return { messages: [{ id: "550e8400-e29b-41d4-a716-446655440099", server_seq: "10",
+        envelope: { v: 1, cipher: "none", key_id: null, blob: "" } }], next_after: "10", has_more: false };
+    }
+    return baseRequest(cfg, path, init);
+  };
+  deps.evaluateCall = async () => ({ status: "imported", policy_revision: "0", local_security_revision: "0" });
+  const result = await cycle(config, { pushLimit: 100, pullLimit: 1000, idleCheckpoint: null, watchPaths: rosterPaths }, deps);
+  assert.equal(readStateCalls, 1,
+    "the read mark still goes out in the same round the push was refused for being over capacity");
+  assert.ok(result.hadActivity, "a message from someone else still arrived this round");
+});
+
 test("an overlapping resend acks every message SENT, duplicates included", async () => {
   // The property the split rests on. A retry after a partial success resends
   // messages the server already has; validateAckMapping compares ack count with
@@ -7247,7 +7786,7 @@ test("runLoop: a refusal is recorded and does NOT leave the loop", async () => {
   // An endpoint the host can actually be read from: the recorded host is the
   // one fact here that says WHERE the operator of that server would be
   // reached, and a fixture without one would let the assertion pass on null.
-  const refusedConfig = { ...config, endpoint: "https://sync.example.test" };
+  const refusedConfig = { ...config, server_url: "https://sync.example.test" };
   await assert.rejects(() => runLoop(refusedConfig, {}, {
     collectInstallBaselineCall: async () => null, // not under test; skip the real scripts walk
     cycleCall: async () => {
@@ -7303,6 +7842,45 @@ test("runLoop: a successful cycle clears a refusal that is no longer true", asyn
     eventCall: async () => {},
   }), /stop/);
   assert.deepEqual(cleared, [config.local_team]);
+});
+
+test("runLoop: a storage-full cycle records the refusal without clearing it, and does not route through isRefusal/backoff", async () => {
+  const recorded = [];
+  const cleared = [];
+  const sleeps = [];
+  let i = 0;
+  const refusedConfig = { ...config, server_url: "https://sync.example.test" };
+  await assert.rejects(() => runLoop(refusedConfig, {}, {
+    collectInstallBaselineCall: async () => null,
+    cycleCall: async () => {
+      i += 1;
+      if (i <= 2) return { pushSaturated: false, storageFull: true, storageFullDetail: "The team holds 100 of 100 messages." };
+      const stop = new Error("stop"); stop.retryable = false; throw stop;
+    },
+    isRetryableCall: (error) => error.retryable === true,
+    // isRefusalCall is only ever reached from the CATCH branch, for a thrown
+    // error -- a storageFull cycle does not throw, so it must never land
+    // here. The real "stop" error at i===3 legitimately reaches it once, to
+    // be told (correctly) that it is not a refusal.
+    isRefusalCall: (error) => {
+      assert.equal(error?.message, "stop", "only the thrown error may reach isRefusalCall");
+      return false;
+    },
+    recordRefusalCall: async (team, fact) => { recorded.push({ team, ...fact }); },
+    clearRefusalCall: async (team) => { cleared.push(team); },
+    recordCycleCall: async () => {},
+    nowCall: () => "2026-12-30T00:00:00Z",
+    sleepCall: async (ms) => { sleeps.push(ms); },
+    eventCall: async () => {},
+  }), /stop/);
+  assert.equal(i, 3, "the loop kept going, at the ordinary pace, not the refusal backoff");
+  assert.deepEqual(cleared, [], "a storage-full success must not clear its own refusal record");
+  assert.equal(recorded.length, 2);
+  assert.equal(recorded[0].status, 413);
+  assert.equal(recorded[0].code, "over_capacity");
+  assert.equal(recorded[0].detail, "The team holds 100 of 100 messages.");
+  assert.equal(recorded[0].endpoint_host, "sync.example.test");
+  assert.ok(!sleeps.includes(60000), "no refusal-style backoff was taken for a storage-full round");
 });
 
 test("runLoop: a non-retryable error that is NOT a refusal still ends the loop", async () => {
@@ -8114,4 +8692,34 @@ test("reprocess evaluates again what was started ahead of a key rotation", async
   assert.equal(calls["2"], 1);
   assert.equal(calls["3"], 2);
   assert.equal(calls["4"], 2);
+});
+
+test("truncateAtWord: a single word longer than max is cut exactly at max, never left whole and never past max", () => {
+  const word = "a".repeat(450);
+  const cut = truncateAtWord(word, 400);
+  assert.equal(cut.length, 400);
+  assert.equal(cut, "a".repeat(400));
+});
+
+test("truncateAtWord: the cut never splits a surrogate pair -- lands before the pair, not inside it", () => {
+  // U+1F600 (a surrogate pair in UTF-16, one entry in the [...text] code-point
+  // array) sits exactly on the max boundary: a code-unit-based slice would
+  // split it and produce an unpaired surrogate; truncateAtWord must not.
+  const text = "x".repeat(399) + "\u{1F600}" + "y".repeat(50);
+  const cut = truncateAtWord(text, 400);
+  assert.equal([...cut].length, 400);
+  assert.equal(cut, "x".repeat(399) + "\u{1F600}");
+});
+
+test("refusalDetail: strips ANSI CSI/OSC escapes, C0/C1 controls, and U+2028/U+2029, collapsing to one space", () => {
+  const message = "free\u001b[31m plan\u0085 limit\u2028 reached\u2029 end";
+  const clean = refusalDetail({ error: { message } });
+  assert.equal(clean, "free plan limit reached end");
+});
+
+test("refusalDetail: truncates at 500 code points, never mid-surrogate-pair", () => {
+  const message = "z".repeat(499) + "\u{1F600}" + "more text after the limit";
+  const clean = refusalDetail({ error: { message } });
+  assert.equal([...clean].length, 500);
+  assert.equal(clean, "z".repeat(499) + "\u{1F600}");
 });

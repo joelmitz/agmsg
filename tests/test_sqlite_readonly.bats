@@ -99,10 +99,11 @@ STUB
   # not -batch is given a -init file at all. Without stderr split into
   # its own file, that banner line lands IN the captured value ahead of
   # the real row.
-  if [ "$(uname -s)" = Darwin ]; then
-    run script -q /dev/null bash -c 'source "'"$SCRIPTS"'/lib/sqlite-output.sh"; agmsg_sqlite_capture_ro "'"$db"'" -init "'"$initfile"'" "SELECT desired FROM daemon_intent;"'
+  local cmd='source "'"$SCRIPTS"'/lib/sqlite-output.sh"; agmsg_sqlite_capture_ro "'"$db"'" -init "'"$initfile"'" "SELECT desired FROM daemon_intent;"'
+  if script --version 2>/dev/null | grep -q util-linux; then
+    run script -qec "bash -c '$cmd'" /dev/null
   else
-    run script -q -e -c "bash -c 'source \"$SCRIPTS/lib/sqlite-output.sh\"; agmsg_sqlite_capture_ro \"$db\" -init \"$initfile\" \"SELECT desired FROM daemon_intent;\"'" /dev/null
+    run script -q /dev/null bash -c "$cmd"
   fi
   [ "$status" -eq 0 ]
   grep -qF "on" <<<"$output"
@@ -139,13 +140,7 @@ STUB
   [ "${errf#"$db".ro-err.}" != "$errf" ]
   # mktemp's own default mode, not whatever the ambient umask would have
   # given a bare `2>path` redirect.
-  local mode
-  if [ "$(uname -s)" = Darwin ]; then
-    mode="$(stat -f %Lp "$errf")"
-  else
-    mode="$(stat -c %a "$errf")"
-  fi
-  [ "$mode" = "600" ]
+  [ "$(stat -c %a "$errf" 2>/dev/null || stat -f %Lp "$errf" 2>/dev/null)" = "600" ]
 }
 
 @test "agmsg_sqlite_capture_ro: a planted symlink at the exact error-file path is never followed or truncated" {

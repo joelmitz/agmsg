@@ -47,6 +47,8 @@ if [ ! -f "$SCRIPT_DIR/../teams/$TEAM/config.json" ]; then
   exit 1
 fi
 source "$SCRIPT_DIR/lib/storage.sh"
+# storage-full-notice.sh is sourced lazily inside _agmsg_say_storage_full,
+# only once a refusal record's own path tests present with a bare [ -f ].
 agmsg_storage_load
 
 # Acknowledgement is best-effort: the inbox still works with an old daemon,
@@ -97,7 +99,13 @@ if [ "$QUIET" != true ] && [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
     # 3: the round trip finished and received; only an unsent message is left, which
     # is the sender's concern and not a reason to say the server was unreachable.
     if [ "$_agmsg_fetch_rc" -ne 0 ] && [ "$_agmsg_fetch_rc" -ne 3 ]; then
-      _agmsg_fetch_note="could not reach the server (${AGMSG_FETCH_REASON:-}); showing what this machine had at $_agmsg_fetch_started"
+      if [ "$_agmsg_fetch_rc" -eq 4 ]; then
+        _agmsg_fetch_note="Still reading older messages of team \"$TEAM\": about ${AGMSG_FETCH_BEHIND:-many} to go. Run this command again to read on. (showing what this machine had at $_agmsg_fetch_started)"
+      elif [ "$_agmsg_fetch_rc" -eq 18 ]; then
+        _agmsg_fetch_note="${AGMSG_FETCH_REASON:-a newer team key is needed}; showing messages already on this computer"
+      else
+        _agmsg_fetch_note="could not reach the server (${AGMSG_FETCH_REASON:-}); showing what this machine had at $_agmsg_fetch_started"
+      fi
     fi
     fi
   fi
@@ -197,10 +205,61 @@ _agmsg_wait_for_message() {
 
 _agmsg_say_none() {
   if [ -n "$_agmsg_fetch_note" ]; then
-    echo "agmsg: I could not check for new messages: $_agmsg_fetch_note (nothing was waiting on this machine)"
+    case "$_agmsg_fetch_note" in
+      "Still reading older messages of team"*)
+        # The server was reached; the messages are being read page by page (not an unreachable server).
+        echo "agmsg: $_agmsg_fetch_note" ;;
+      *) echo "agmsg: I could not check for new messages: $_agmsg_fetch_note (nothing was waiting on this machine)" ;;
+    esac
   else
     echo "No new messages."
   fi
+  _agmsg_say_storage_full
+  _agmsg_say_reach
+}
+
+# One line about THIS team's own last refused push (the engine's record, or
+# the fetch round just above's own refusal if it carried one) -- said once
+# per inbox call, whether or not there were any new messages to show, and
+# skipped the same way the existing fetch note is: --quiet (a hook's own
+# silent mode) and the AGMSG_INBOX_STATUS_FILE relay (entry.sh says it in its
+# own sentence instead, so it is not said twice).
+_agmsg_say_storage_full() {
+  [ "$QUIET" != true ] || return 0
+  [ -z "${AGMSG_INBOX_STATUS_FILE:-}" ] || return 0
+  local root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}" record json detail
+  record="$root/run/remote-sync.$TEAM.refusal.json"
+  [ -f "$record" ] || return 0
+  . "$SCRIPT_DIR/lib/storage-full-notice.sh"
+  json="$(storage_full_record "$TEAM" "$root")" || return 0
+  detail="$(storage_full_detail_from "$json")"
+  if [ -n "$detail" ]; then
+    echo "agmsg: $detail"
+  elif declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_demand "$TEAM"; then
+    if storage_full_is_cloud_from "$json"; then
+      echo "agmsg: Your agmsg cloud storage is full. Messages you send are saved on this computer, not sent yet. They go out with your next send or inbox check once space is free."
+    else
+      echo "agmsg: The storage of this account is full. Messages you send are saved on this computer, not sent yet. They go out with your next send or inbox check."
+    fi
+  elif storage_full_is_cloud_from "$json"; then
+    echo "agmsg: Your agmsg cloud storage is full. Messages you send are saved on this computer, not sent yet. They go out when space frees up, or right away after an upgrade."
+  else
+    echo "agmsg: The storage of this account is full. Messages you send are saved on this computer, not sent yet. They go out by themselves when space frees up."
+  fi
+}
+
+# One line when this computer has not reached the server for a while
+# (lib/sync-reach.sh, shared with the per-turn hook). Said with the storage-full
+# line, under the same two skips: --quiet, and the entry.sh status relay.
+_agmsg_say_reach() {
+  [ "$QUIET" != true ] || return 0
+  [ -z "${AGMSG_INBOX_STATUS_FILE:-}" ] || return 0
+  [ -r "$SCRIPT_DIR/lib/sync-reach.sh" ] || return 0
+  local line
+  . "$SCRIPT_DIR/lib/sync-reach.sh"
+  line="$(agmsg_sync_reach_line "$TEAM" 2>/dev/null)" || return 0
+  [ -z "$line" ] || echo "agmsg: $line"
+  return 0
 }
 
 # Rule 4 on an always-on host: a plain inbox asks agmsgd's `check` BEFORE it reads the store. A wait
@@ -312,6 +371,8 @@ trap - EXIT HUP INT TERM
 # AGMSG_INBOX_STATUS_FILE (internal, set by entry.sh): the entry says the note and the read-mark state
 # in its own sentence, from the status written below; the lines are not printed twice.
 [ -z "$_agmsg_fetch_note" ] || [ -n "${AGMSG_INBOX_STATUS_FILE:-}" ] || echo "agmsg: $_agmsg_fetch_note"
+_agmsg_say_storage_full
+_agmsg_say_reach
 COUNT=$(printf '%s\n' "$ROWS" | wc -l | tr -d ' ')
 echo "$COUNT new message(s):"
 echo ""
@@ -362,8 +423,8 @@ if [ "${#IDS[@]}" -gt 0 ]; then
     # The first round of this call already failed: another bounded wait would only
     # repeat it, so the reason is that round's.
     _agmsg_mark_rc=0
-    if [ -n "$_agmsg_fetch_note" ]; then
-      _agmsg_mark_rc=1 # AGMSG_FETCH_REASON still holds that round's reason
+    if [ -n "$_agmsg_fetch_note" ] || [ "${AGMSG_FETCH_MARKS_OWED:-0}" = 1 ]; then
+      _agmsg_mark_rc=1 # AGMSG_FETCH_REASON still holds that round's reason (a round that put the marks off says why)
     else
       agmsg_read_flush "$TEAM" "$(agmsg_fetch_bound AGMSG_INBOX_FETCH_SECONDS 5)" || _agmsg_mark_rc=$?
     fi

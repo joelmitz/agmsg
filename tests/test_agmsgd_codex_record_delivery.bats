@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# agmsgd_codex_record_delivery.test.mjs の起動役。
+# agmsgd_codex_record_delivery.isolated.mjs の起動役。
 #
 # テスト本体は、実 HOME・既存の設定・実 agmsg に触れないよう、ここで作る一時
 # ディレクトリの中だけで動く。ここは「本体のガードが通る環境を安全に作る」だけで、
@@ -41,7 +41,7 @@ teardown() {
     XDG_RUNTIME_DIR="$ISO_ROOT/xdg/runtime" \
     AGMSG_TEST_ISOLATION_ROOT="$ISO_ROOT" AGMSG_TEST_ISOLATION_PARENT="$ISO_PARENT" \
     AGMSG_TEST_ISOLATION_TOKEN="$ISO_TOKEN" \
-    node --test "$BATS_TEST_DIRNAME/agmsgd_codex_record_delivery.test.mjs"
+    node --test "$BATS_TEST_DIRNAME/agmsgd_codex_record_delivery.isolated.mjs"
   echo "$output"
   [ "$status" -eq 0 ]
 }

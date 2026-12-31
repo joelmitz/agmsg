@@ -67,6 +67,9 @@ test("runLoop: after a bounded number of tries it says what to run, waits a minu
       },
       escrowSyncCall: async () => { syncs += 1; return 0; },
       sleepCall: async (ms) => { sleeps.push(ms); },
+      readKeyWaitCall: async () => null,
+      waitHeldEpochCall: async () => 1,
+      keyWaitLogCall: async (_team, line) => { written.push(line); },
       recordRefusalCall: async (team, record) => { records.push([team, record.code]); },
       eventCall: async () => {},
     }), /stop/);
@@ -77,11 +80,10 @@ test("runLoop: after a bounded number of tries it says what to run, waits a minu
   assert.equal(syncs, 45);
   assert.equal(sleeps.filter((ms) => ms === 60000).length, 6);
   assert.equal(sleeps.filter((ms) => ms === 3000).length, 39);
-  const lines = written.filter((text) => text.includes("could not get the new key"));
+  const lines = written.filter((text) => text.includes("new one could not be fetched yet"));
   assert.equal(lines.length, 1, "said once");
   assert.ok(lines.length >= 1, "a stated line names what happened");
-  assert.match(lines[0], /escrow-install/u);
-  assert.match(lines[0], /sync start/u);
+  assert.doesNotMatch(lines[0], /escrow-install|approval|own key/u);
 });
 
 test("runLoop: a team that keeps its own key is told the hand route at once, not escrow-install", async () => {
@@ -101,6 +103,9 @@ test("runLoop: a team that keeps its own key is told the hand route at once, not
       },
       escrowSyncCall: async () => { syncs += 1; return ESCROW_SYNC_OWN_KEY; },
       sleepCall: async () => {},
+      readKeyWaitCall: async () => null,
+      waitHeldEpochCall: async () => 1,
+      keyWaitLogCall: async (_team, line) => { written.push(line); },
       recordRefusalCall: async (team, record) => { records.push([team, record.code]); },
       eventCall: async () => {},
     }), /stop/);
@@ -214,6 +219,31 @@ test("publishIdentityExclusive: two different keys for one key id, only the firs
   // The same key again is accepted and changes nothing.
   await publishIdentityExclusive(destination, winner);
   assert.equal(existsSync(destination), true);
+});
+
+test("publishIdentityExclusive: a run cut after the temp file (a stray temp, no key file) is finished by the next run; a run cut after the key file is accepted again", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  if (spawnSync("age-keygen", ["--version"]).error) { t.skip("age-keygen is not installed"); return; }
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, readdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const { publishIdentityExclusive } = await import("../scripts/internal/remote-sync.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "agmsg-cut-"));
+  const source = join(dir, "src.key");
+  const out = execFileSync("age-keygen", [], { encoding: "utf8" });
+  writeFileSync(source, out.split("\n").filter((l) => l.startsWith("AGE-SECRET-KEY-")).join("\n") + "\n", { mode: 0o600 });
+  const destination = join(dir, "keys", "epoch-cut.key");
+  mkdirSync(join(dir, "keys"), { recursive: true });
+  // A run killed after writing its temp file and before the link: a stray temp (a half-written one too), no key file.
+  writeFileSync(`${destination}.99999.deadbeef.tmp`, "AGE-SECRET-KEY-HALF", { mode: 0o600 });
+  assert.equal(existsSync(destination), false, "a cut before the link leaves no key file, so no half key is ever in use");
+  await publishIdentityExclusive(destination, source);
+  assert.equal(readFileSync(destination, "utf8"), readFileSync(source, "utf8"));
+  // A run killed after the key file and before the configuration step: the next run finds the same key and goes on.
+  await publishIdentityExclusive(destination, source);
+  assert.equal(readFileSync(destination, "utf8"), readFileSync(source, "utf8"));
+  assert.ok(readdirSync(join(dir, "keys")).includes("epoch-cut.key"));
 });
 
 test("keyRotationPending: a rotation announced but not yet in force holds new sealing, and clears once it is", async () => {

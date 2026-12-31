@@ -68,7 +68,7 @@ teardown() { teardown_test_env; }
     [ "$status" -eq 1 ]
     [ "$(wc -l <<<"$output" | tr -d ' ')" -eq 1 ]
     grep -Fq "not available under the grokbot terminal" <<<"$output"
-    grep -Fq "the 5-minute routine (agmsg daemon start, then inbox.sh) is what wakes this agent" <<<"$output"
+    grep -Fq "the scheduled routine (agmsg daemon start, then inbox.sh) is what wakes this agent" <<<"$output"
   done
 }
 
@@ -140,16 +140,18 @@ teardown() { teardown_test_env; }
   run bash -c 'source "$1/scripts/lib/type-registry.sh"; source "$1/scripts/lib/skill-render.sh"; SCRIPT_DIR="$1" agmsg_render_skill grok-build agmsg "$2"' _ "$BATS_TEST_DIRNAME/.." "$out"
   [ "$status" -eq 0 ]
   local s; s="$(cat "$out")"
-  grep -Fq '`host-setup.sh` in step 5 prints the routine to register.' <<<"$s"
-  # The routine text itself moved into scripts/host-setup.sh (grokbot branch).
-  local hs; hs="$(sed -n '/^  grokbot)$/,/^    ;;$/p' "$BATS_TEST_DIRNAME/../scripts/host-setup.sh")"
-  grep -Fq 'register this as one routine with your own scheduler, every 5 minutes, run by your shell each time (never as a saved script: a saved script can read a message but cannot answer it).' <<<"$hs"
-  grep -Fq 'Check once that it is listed.' <<<"$hs"
-  grep -Fq 'If this host offers no way to register it, say so in one plain line' <<<"$hs"
-  grep -Fq 'agmsg daemon start' <<<"$hs"
-  grep -Fq 'unread-count.sh $TEAM $MEMBER' <<<"$hs"
-  grep -Fq 'inbox.sh $TEAM $MEMBER' <<<"$hs"
-  grep -Fq 'A run that cannot answer leaves the messages unread for the next one.' <<<"$hs"
+  grep -Fq 'host-setup.sh` in step 5 prints the routine to register' <<<"$s"
+  # The routine itself is printed by host-setup.sh.
+  local h="$BATS_TEST_DIRNAME/../scripts/host-setup.sh"
+  grep -Fq 'register this as one routine with your own scheduler, every $GROKBOT_ROUTINE_MINUTES minutes, run by your shell each time' "$h"
+  grep -Fq 'a saved script can read a message but cannot answer it' "$h"
+  grep -Fq 'Check once that it is listed' "$h"
+  grep -Fq 'If this host offers no way to register it, say so in one plain line' "$h"
+  local routine; routine="$(sed -n '/^  grokbot)$/,/^    ;;$/p' "$h")"
+  grep -Fq 'agmsg daemon start' <<<"$routine"
+  grep -Fq 'unread-count.sh $TEAM $MEMBER' <<<"$routine"
+  grep -Fq 'inbox.sh $TEAM $MEMBER' <<<"$routine"
+  grep -Fq 'A run that cannot answer leaves the messages unread for the next one.' <<<"$routine"
 }
 
 @test "grokbot: the terminal README says the same two things about the routine" {

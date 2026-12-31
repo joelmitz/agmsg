@@ -10,6 +10,8 @@
 // 隔離: このファイルは、wrapper(test_agmsgd_codex_record_delivery.bats)が作った
 // 一時ディレクトリの中だけで動く。実 HOME・既存の設定・実 agmsg には触れない。
 // 起動直後のガード(許可リスト方式)が満たされなければ、何も作らずに失敗する。
+// 名前を *.test.mjs にしないのは、CI の Node tests job が tests/*.test.mjs を wrapper なしで
+// すべて実行するため(ガードで失敗する)。この試験は bats の shard で wrapper から実行される。
 // プロセスへ signal は一切送らない(存在確認の signal 0 だけ)。
 
 import assert from 'node:assert/strict';

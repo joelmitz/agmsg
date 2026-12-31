@@ -18,6 +18,86 @@ teardown() { teardown_test_env; }
 identify() { bash "$SCRIPTS/terminal-record.sh" identify "$@"; }
 record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
 
+isolate_cli_detection() {
+  unset CODEX_SANDBOX CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID GEMINI_CLI GEMINI_API_KEY GROK_SESSION_ID
+  # The real runner may itself be a detected CLI; make ancestors deterministic.
+  printf '\ncompat_get_comm() { echo bash; }\ncompat_get_ppid() { echo 1; }\n' >> "$SCRIPTS/lib/compat.sh"
+}
+
+@test "host identify JSON: live host types come from manifests, with no record write" {
+  JARVIS_HATCHLING_ID=hatch-1 CLAUDE_CODE_REMOTE=1 run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"muse","agent_type":"muse"}' ]
+  [ -z "$(record)" ]
+  CLAUDE_CODE_REMOTE=1 run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"claude-code-remote","agent_type":"claude-code"}' ]
+  GROK_BOT_CLAIM_PRINCIPAL=p run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"grokbot","agent_type":"grok-build"}' ]
+}
+
+@test "host identify JSON: write works in either option order and reconciles stale records" {
+  printf 'grokbot\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  CLAUDE_CODE_REMOTE=1 run identify --write --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"claude-code-remote","agent_type":"claude-code"}' ]
+  [ "$(record)" = claude-code-remote ]
+  JARVIS_HATCHLING_ID=hatch-1 run identify --json --write
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"muse","agent_type":"muse"}' ]
+  [ "$(record)" = muse ]
+}
+
+@test "host identify JSON: a named Dot stays Dot with null type despite CLI and live host signals" {
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  CODEX_THREAD_ID=thread CLAUDE_CODE_REMOTE=1 run identify --json --write
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"dots","agent_type":null}' ]
+  [ "$(record)" = dots ]
+}
+
+@test "host identify JSON: recorded hosts retain their manifest type without a live signal" {
+  printf 'grokbot\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"grokbot","agent_type":"grok-build"}' ]
+}
+
+@test "host identify JSON: plain uses actual CLI detection" {
+  isolate_cli_detection
+  CODEX_THREAD_ID=thread run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"plain","agent_type":"codex"}' ]
+  CLAUDE_CODE_SESSION_ID=session run identify --json
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"plain","agent_type":"claude-code"}' ]
+}
+
+@test "host identify JSON: plain without detected CLI reports null instead of the detector default" {
+  isolate_cli_detection
+  run identify --json --write
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"schema_version":1,"host":"plain","agent_type":null}' ]
+  [ -z "$(record)" ]
+}
+
+@test "host identify JSON: manifest type is data, escaped without shell execution" {
+  local value=$'type\\name\t"quotes"\r$(exit 3)'
+  printf 'agent_type=%s\n' "$value" >> "$SCRIPTS/drivers/terminals/dots/terminal.conf"
+  printf 'dots\n' > "$TEST_SKILL_DIR/run/install-terminal"
+  run identify --json
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .agent_type <<<"$output")" = "$value" ]
+}
+
+@test "host identify JSON: unknown options fail before writing a record" {
+  CLAUDE_CODE_REMOTE=1 run identify --json --write --unknown
+  [ "$status" -eq 2 ]
+  [ "$output" = 'terminal-record.sh: unknown identify option: --unknown' ]
+  [ -z "$(record)" ]
+}
+
 @test "host identify: no signal and no record is plain, said as such, and nothing is recorded" {
   run identify --write
   [ "$status" -eq 0 ]
@@ -107,8 +187,9 @@ record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
   local out
   out="$(sed -n '/^_remote_host_line()/,/^}/p' "$SCRIPTS/remote.sh")"
   grep -Fq 'terminal-record.sh" identify --write' <<<"$out"
-  # Both callers that build a first approval body print it first.
-  [ "$(grep -c '^  _remote_host_line$' "$SCRIPTS/remote.sh")" -eq 2 ]
+  # The three callers that build an approval body print it first: the first approval (connect or pull),
+  # reapprove, and the repair that asks for one more approval naming a team.
+  [ "$(grep -c '^  _remote_host_line$' "$SCRIPTS/remote.sh")" -eq 3 ]
 }
 
 # The cloud CLI calls the body builder directly, without remote.sh: the builder applies the same
@@ -127,4 +208,49 @@ record() { cat "$TEST_SKILL_DIR/run/install-terminal" 2>/dev/null || true; }
   out="$(sed -n '/^_remote_host_line()/,/^}/p' "$SCRIPTS/remote.sh")"
   grep -Fq 'SKILL_DIR="$CONNECTION_ROOT" bash "$SCRIPT_DIR/terminal-record.sh" identify --write' <<<"$out"
   grep -Fq 'export AGMSG_HOST_RECONCILED="$CONNECTION_ROOT"' <<<"$out"
+}
+
+# Muse is named by a dir line and a record line in env-markers.conf; a host is record-only only when
+# its id has a record line and no dir/env line, whatever the order of the lines. The directory itself
+# (/opt/muse/skills) cannot be made in a test; the live signal stands for the live side.
+_muse_answers() {   # the five answers of a Muse that has a live signal and a record line
+  JARVIS_HATCHLING_ID=hatch-1 run identify --write
+  [ "$status" -eq 0 ]
+  grep -q "^host: muse (detected, recorded now)" <<<"$output"
+  [ "$(record)" = muse ]
+  # a detected record, another host live (no Muse signal): the record is corrected to the live one
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  [ "$status" -eq 0 ]
+  grep -q "^host: claude-code-remote (detected; was recorded as muse, record updated)" <<<"$output"
+  [ "$(record)" = claude-code-remote ]
+  # a record named with --terminal muse stays, the live host is named as also matched
+  bash "$SCRIPTS/terminal-record.sh" set muse
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  [ "$status" -eq 0 ]
+  grep -q "^host: muse (named with --terminal, kept), also matched: claude-code-remote" <<<"$output"
+  [ "$(record)" = muse ]
+  # a Dot is still record-only: named, it stays against a live signal
+  bash "$SCRIPTS/terminal-record.sh" set dots
+  CLAUDE_CODE_REMOTE=1 run identify --write
+  [ "$status" -eq 0 ]
+  [ "$(record)" = dots ]
+}
+
+@test "muse record line: a live Muse is detected, a detected record is corrected, a named one is kept, a Dot stays record-only" {
+  grep -qxF "muse record muse" "$SCRIPTS/drivers/env-markers.conf"
+  _muse_answers
+}
+
+@test "muse record line: the same answers with the two muse lines in the other order" {
+  local conf="$SCRIPTS/drivers/env-markers.conf" line
+  while IFS= read -r line; do
+    case "$line" in
+      "muse dir "*) ;;
+      "muse record muse") printf 'muse record muse\n%s\n' "muse dir /opt/muse/skills" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done < "$conf" > "$conf.tmp"
+  mv "$conf.tmp" "$conf"
+  [ "$(grep -n "^muse " "$conf" | head -1 | cut -d: -f2)" = "muse record muse" ]
+  _muse_answers
 }

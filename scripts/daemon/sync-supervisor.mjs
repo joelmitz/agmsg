@@ -367,12 +367,21 @@ export function defaultSignalGroup(pid, signal, { platform = process.platform, r
 function defaultBreakStaleLock(lockLibPath, lockDir, { env = process.env } = {}) {
   const libArg = process.platform === "win32" ? lockLibPath.replaceAll("\\", "/") : lockLibPath;
   const lockArg = process.platform === "win32" ? lockDir.replaceAll("\\", "/") : lockDir;
-  // Never kill mid-check with execFile's timeout: once _agmsg_lock_break_dead moves
-  // .config.lock.holder to .dead.*, killing the child leaves a holderless lock that
-  // nothing will reclaim. The check runs in the background so pollOnce never waits.
-  const script = 'source "$1" || exit 1; _agmsg_lock_holder_gone "$2" || exit 2; _agmsg_lock_break_dead "$2" || exit 3; exit 0';
+  // Never kill mid-check with execFile's timeout: once _agmsg_lock_break_stale has moved the
+  // dead marker aside, killing the child leaves the lock without one, and it is then judged only
+  // by its age (10 minutes). The check runs in the background so pollOnce never waits.
+  // The judgement takes the lock over in the name of this child, which frees it again at once:
+  // the next poll takes it with mkdir, like any other caller.
+  const script = [
+    'source "$1" || exit 1',
+    'host="${HOSTNAME:-$(uname -n)}"; token="$host.$$.$3"',
+    "printf -v record 'token %s\\npid %s\\ncommand agmsgd-stale-lock\\nhost %s\\n' \"$token\" \"$$\" \"$host\"",
+    '_agmsg_lock_break_stale "$2" "$record" "$token" || exit 2',
+    '_agmsg_lock_free "$2" "$token" || exit 3',
+  ].join("; ");
+  const nonce = randomBytes(16).toString("hex");
   return new Promise(resolve => {
-    execFile(resolveBash(), ["-c", script, "_", libArg, lockArg], { windowsHide: true, env }, error => {
+    execFile(resolveBash(), ["-c", script, "_", libArg, lockArg, nonce], { windowsHide: true, env }, error => {
       resolve(!error);
     });
   });
@@ -1189,11 +1198,12 @@ export function createSyncSupervisor({
     // like 0/3, not a failure; only the "nothing queued" claim it would make at
     // 0 is replaced by naming what is still owed. 75: a send or inbox is
     // fetching right now. None of these is a failure.
-    if (code === 0 || code === 3 || code === 13 || code === 75) {
+    if (code === 0 || code === 3 || code === 4 || code === 13 || code === 75) {
       entry.failures = 0;
       if (code !== 75) entry.lastProgressAt = iso(now());
       entry.state = "waiting";
       entry.reason = code === 3 ? "something is still queued for the next round trip"
+        : code === 4 ? "still reading older messages of the team (a long backlog, read a page at a time)"
         : code === 13 ? "the roster and read position from before unlock are still owed"
         : "";
       persist(entry, true);
@@ -1263,10 +1273,19 @@ export function createSyncSupervisor({
       if (rejoinMarks(root, team) === entry.removed.marks) { persist(entry); return; }
       entry.removed = null; entry.failures = 0;
     }
+    let pendingSeen = null;
     if (entry.state === "awaiting_unlock") {
-      if (mtimeOf(join(root, "teams", team, "config.json")) === entry.configMtime && t - (entry.lastStartAt ?? 0) < L.UNLOCK_RETRY_MS) { persist(entry); return; }
+      // A key install records a restart request (as it does for an engine team); a newer one than
+      // the last seen ends the wait now instead of at the next timer.
+      const requestedAt = mtimeOf(supervisorRestartPath(installRoot, team));
+      // Taken as seen only once the retry can run (after the tick throttle below), so a request that
+      // arrives inside the throttle is kept for the next poll.
+      const requested = requestedAt !== null && entry.restartSeen !== requestedAt;
+      if (requested) pendingSeen = requestedAt;
+      if (!requested && mtimeOf(join(root, "teams", team, "config.json")) === entry.configMtime && t - (entry.lastStartAt ?? 0) < L.UNLOCK_RETRY_MS) { persist(entry); return; }
     }
     if (entry.lastStartAt !== null && t - entry.lastStartAt < (limits.FETCH_TICK_MS ?? fetchIntervalMs(installRoot))) { persist(entry); return; }
+    if (pendingSeen !== null) entry.restartSeen = pendingSeen;
     let fd;
     try {
       mkdirSync(runDir, { recursive: true, mode: 0o700 });

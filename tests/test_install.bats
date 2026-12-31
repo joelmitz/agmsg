@@ -2261,10 +2261,16 @@ EOF
   chmod +x "$BATS_TEST_TMPDIR/bin/npx"
 }
 
+_duet_assert_refresh_notice_count() {   # <expected count>
+  local notice="  agent: run  bash $SK/scripts/host-setup.sh <team> <member>  once, with the team and member from the agmsg line in this project's CLAUDE.md, and do what it prints: it refreshes that line."
+  [ "$(grep -Fxc "$notice" <<<"$output" || true)" -eq "$1" ]
+}
+
 @test "install on a Duet container: the setup script follows the installed version and is never moved to an older one" {
   mkdir -p "$BATS_TEST_TMPDIR/mnt"
   _duet_install_env "$FAKE_HOME"
   [ "$status" -eq 0 ]
+  _duet_assert_refresh_notice_count 0
   local setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" v
   v="$(cat "$REPO_ROOT/VERSION")"
   grep -Fq "if npx -y agmsg@$v install --terminal claude-code-remote" "$setup"
@@ -2276,13 +2282,14 @@ EOF
   [ "$status" -eq 0 ]
   grep -Fq 'if npx -y agmsg@99.0.0 install' "$setup"
   grep -Fq "setup script at $setup installs agmsg 99.0.0" <<<"$output"
-  grep -Fq 'scripts/host-setup.sh <team> <member>  once' <<<"$output"
+  _duet_assert_refresh_notice_count 1
   # One from an older agmsg is raised to this one.
   sed -i.bak "s/agmsg@99.0.0 /agmsg@1.0.0 /" "$setup"
   run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
     AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
   [ "$status" -eq 0 ]
   grep -Fq "if npx -y agmsg@$v install" "$setup"
+  _duet_assert_refresh_notice_count 1
 }
 
 @test "install on a Duet container: after a rebuild the per-turn line brings agmsg back from the mount and reads; a failed restore says so and runs nothing else" {
@@ -2335,9 +2342,14 @@ EOF
   [ "$status" -eq 0 ]
   grep -q 'restored this machine from the backup' <<<"$output"
   [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  _duet_assert_refresh_notice_count 1
 }
 
 @test "install on a Duet container: a backup from a newer agmsg stops the install after it is whole, saying so; nothing is restored" {
+  # The installed version must be a release number to be compared with the backup's. In a checkout
+  # whose commit has no release tag reachable (a CI clone), git describe gives only a commit id, so
+  # install from the VERSION file as a packaged install does.
+  export GIT_DIR="$BATS_TEST_TMPDIR/no-git"
   local oldhome="$BATS_TEST_TMPDIR/old"
   mkdir -p "$oldhome"
   _duet_install_env "$oldhome"
@@ -2352,6 +2364,7 @@ EOF
   _duet_install_env "$FAKE_HOME"
   [ "$status" -eq 1 ]
   grep -q 'written by agmsg 99.0.0; install that version or newer' <<<"$output"
+  _duet_assert_refresh_notice_count 0
   grep -q 'move that folder aside' <<<"$output"
   [ ! -e "$SK/run/device/age.key" ]
   [ -f "$SK/SKILL.md" ]
@@ -2399,6 +2412,7 @@ _duet_backup_under_base() {   # <home-name> <key text>
     AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ "$status" -eq 1 ]
   grep -q 'could not be restored' <<<"$output"
+  _duet_assert_refresh_notice_count 0
   [ ! -e "$SK/run/device/age.key" ]
 }
 
@@ -2485,6 +2499,82 @@ _markers_of() {   # <skill dir> -> "<bash reader>|<node reader>"
   [ "$status" -eq 0 ]
   [ ! -e "$plain/.agents/skills/agmsg/run/install-terminal" ]
   [ "$(_markers_of "$plain/.agents/skills/agmsg")" = "|" ]
+}
+
+# The muse marker is named by two lines of drivers/env-markers.conf: the directory
+# /opt/muse/skills, and the install's own record of the terminal. Either alone is
+# enough, both name it once, and another host's record does not name it. The
+# directory is pointed at a temporary path in the installed copy of the file, so
+# a computer that really has /opt/muse does not change the outcome.
+_muse_dir_is() {   # <skill dir> <path the muse dir line looks at>
+  local conf="$1/scripts/drivers/env-markers.conf" line
+  while IFS= read -r line; do
+    case "$line" in "muse dir "*) printf 'muse dir %s\n' "$2" ;; *) printf '%s\n' "$line" ;; esac
+  done < "$conf" > "$conf.tmp"
+  mv "$conf.tmp" "$conf"
+  grep -qxF "muse dir $2" "$conf"
+}
+
+@test "muse marker: the real file has both lines" {
+  grep -qxF "muse dir /opt/muse/skills" "$REPO_ROOT/scripts/drivers/env-markers.conf"
+  grep -qxF "muse record muse" "$REPO_ROOT/scripts/drivers/env-markers.conf"
+}
+
+@test "muse marker, both readers: directory only, record only, both (named once), neither, another host's record" {
+  local here="$BATS_TEST_TMPDIR/musedir" gone="$BATS_TEST_TMPDIR/no-such-muse-dir"
+  mkdir -p "$here"
+  # directory only: an install with no record
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/install-terminal" ]
+  _muse_dir_is "$SK" "$here"
+  [ "$(_markers_of "$SK")" = "muse,|muse," ]
+  # neither
+  _muse_dir_is "$SK" "$gone"
+  [ "$(_markers_of "$SK")" = "|" ]
+  # record only: the update records the terminal, the directory is still absent
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update --terminal muse
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = muse ]
+  [ "$(_markers_of "$SK")" = "muse,|muse," ]
+  # both: the id is named once
+  _muse_dir_is "$SK" "$here"
+  [ "$(_markers_of "$SK")" = "muse,|muse," ]
+  # another host's record: an install that says dots, the directory absent: muse is not named
+  local other="$BATS_TEST_TMPDIR/otherhome"
+  mkdir -p "$other"
+  run env HOME="$other" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  _muse_dir_is "$other/.agents/skills/agmsg" "$gone"
+  [ "$(_markers_of "$other/.agents/skills/agmsg")" = "dots,|dots," ]
+}
+
+# The record line for muse must not turn muse into a record-only host: its live signal still
+# detects it on a fresh install, and a record of muse that was DETECTED (not named) is corrected
+# when another host is live, as for any host with a live signal.
+@test "muse: a fresh install with its live signal detects and records it (the record line does not skip the live check)" {
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -q "host: muse (detected, recorded now)" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = muse ]
+}
+
+@test "muse: a detected record of muse is corrected when another host is live; one named with --terminal is kept" {
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = muse ]
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "host: claude-code-remote (detected; was recorded as muse, record updated)" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = claude-code-remote ]
+  local named="$BATS_TEST_TMPDIR/namedhome"
+  mkdir -p "$named"
+  run env HOME="$named" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal muse
+  [ "$status" -eq 0 ]
+  run env HOME="$named" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "host: muse (named with --terminal, kept), also matched: claude-code-remote" <<<"$output"
+  [ "$(head -n 1 "$named/.agents/skills/agmsg/run/install-terminal")" = muse ]
 }
 
 @test "install --terminal dots: an update keeps the record; uninstall and a plain reinstall drop it; a reinstall with the flag records it again; a second install is its own" {

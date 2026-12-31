@@ -50,8 +50,17 @@ a session here, and nothing starts agmsgd on its own.
 Measured 2026-12-05: the container restarts around each turn, so agmsgd lives
 only within a turn, and agmsgd's native notice into an idle web session is
 accepted without starting a turn. So an agent on this host is not woken by a
-message: it reads its agmsg messages at the start of each turn. For the user:
-messages reach it when it next works (each turn); it does not start by itself.
+message: it reads its agmsg messages at the start of each turn.
+
+What starts a turn by itself is one hourly scheduled task in the project that
+only posts the line "Check your agmsg inbox." to the project's channel; that
+post starts a turn in the resting agent, which reads its inbox. Host setup asks
+the agent to make it once and to say so plainly; "stop the hourly check"
+removes it, and a second `CLAUDE.md` line keeps it from coming back. This was
+seen on one account only, on one older version: see the PR that added it for
+what is not yet proven. Where the task cannot be made, the user is told that
+messages reach the agent when it next works (each turn); it does not start by
+itself.
 
 ## Life support (do this, each turn, from the CLAUDE.md line)
 
@@ -136,7 +145,10 @@ scripts below stay as they are.
   Two things run it: the per-turn line in the project's `CLAUDE.md`, which starts
   with `[ -f <scripts>/agmsg ] || bash /mnt/project-files/agmsg-setup.sh --turn`,
   so the first turn after a rebuild brings agmsg back and then reads what arrived
-  while the container was gone; and, if the owner chose it, the environment's
+  without asking the owner again: the saved line records that the owner agreed
+  during setup to run it, including reinstalling agmsg after a rebuild. Setup
+  replaces an earlier agmsg line and tells the owner about this automatic reinstall.
+  The other way, if the owner chose it, is the environment's
   Setup script (Edit cloud environment, Setup script), which does the same before
   the first turn. A restore that fails prints why; with `--turn` it exits 1 and the
   rest of the line does not run, so the agent tells the owner that line. As the

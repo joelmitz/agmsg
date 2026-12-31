@@ -259,7 +259,7 @@ only when you have the reason it names.
 | `--sync fetch\|engine`, `remote.sh sync-mode <team> fetch\|engine` | `connect`, `pull`, existing team | Choose the sync mode yourself instead of the one the recorded terminal gives (on demand for an always-on host, the engine otherwise). For a container or recycled VM. See [Syncing on demand](#syncing-on-demand). |
 | `remote.sh sync mode standalone` | the install | Keep running the engines yourself: an update leaves a mode you chose this way alone. `remote.sh sync mode agmsgd` ends the choice. See [Who runs sync](#who-runs-sync). |
 | `--plain` | `connect` | Stay unencrypted even if the server offers key escrow. See [When the server keeps a copy of the team key](#when-the-server-keeps-a-copy-of-the-team-key). |
-| `--e2ee` | `connect` | End-to-end encryption with a hand-carried key, even if the server would otherwise escrow one. See [Extra: end-to-end encryption](#extra-end-to-end-encryption). |
+| `--e2ee` | `connect` | End-to-end encryption with a hand-carried key, even if the server would otherwise escrow one. For an open-source server only: a server that takes one kind of team (`one-team-kind` in its `features`) stops it before anything is sent. See [Extra: end-to-end encryption](#extra-end-to-end-encryption). |
 | `key.sh handoff`, `unlock --bundle` | machine A, machine B | Carry and open that key by hand. Same section. |
 | `--machine-name` | `connect`, `pull` | The name the approval page shows for this machine, replacing the kept one. See [connecting by device approval](#extra-connecting-by-device-approval). |
 | `remote.sh grant-add <team>` | an approved machine | Ask approval to reach one more team by hand (`pull` does it itself, and prints this line only if that fails); works for a team not yet held here. Same section. |
@@ -297,6 +297,12 @@ A machine that used agmsg cloud before 1.10 is bound to an address of the form `
 
 One machine needs one approval per server. When this machine already holds a live approval on that server and the team answers to it, `reapprove` moves the team onto that approval with no new link. After an upgrade, `remote.sh reapprove --all` handles every team that needs it in one command: the first team of a server asks for the approval, and the rest reuse it. The update itself names that command when a team is still bound to an agmsg cloud address from before 1.10. Once a team is approved again, its sync starts again (its engine, or agmsgd when this install uses it).
 
+An agmsg cloud sign-in cannot replace a live device serving this computer's connected teams with a device from another account. The client checks the server's device identities before adopting an approval or resuming a device, including a device held only at the sync address. A refused replacement keeps the local credential, keys, messages and running sync. If the server cannot confirm the identities, nothing is changed and the same command can be retried. Ordinary `connect` and `pull` continue to reuse an existing approval.
+
+The check uses the existing device's sync token to read the cloud account's device list, which includes an approved device before its first token and older devices that cannot be resumed by key proof. The token stays in memory and goes only to an API address already recorded for that service, or the same origin. A missing API relationship produces an inconclusive check rather than sending the token to a newly supplied address. Self-hosted servers without the existing cloud `machine-anchor` feature retain their approval behavior.
+
+To keep the existing account, approve with the sign-in used before. To use another account on this computer, run `agmsg-cloud logout`, then `agmsg-cloud` again. Its existing teams stop syncing, stay with their original account, and are not deleted or moved to the new account. Use a CLI version that signs out the core at both the approval and sync addresses. An approval already confirmed in the browser can remain on the other account's Computers page; that account's owner can revoke it there.
+
 A machine that has not been used for about 90 days is treated the same way and is approved again; there is no other expiry.
 
 ### Removing a machine
@@ -309,8 +315,9 @@ A server that lists `key-escrow` in its `features` keeps a wrapped copy of a tea
 
 - `connect` of a team that has no key of its own makes the team encrypted (`age-v1`) by default, with a wrapped copy of the key on the server (so this is not end-to-end encryption: the server's operator can open that copy): it makes the first key, registers this machine's own device key with the server, and sends the first epoch's key and snapshot. It says so on one line. The team's existing messages are still not sent unless `--with-history` is given. Nothing has to be installed for this: the `age` and `age-keygen` programs are used when they are on `PATH`, and the age bundled with agmsg does the same work when they are not (the files are the same format, so a team keyed either way opens on any machine). A team that already has its own key stays on that key. `--e2ee` always takes the manual path instead (a hand-carried key, never escrowed); `--plain` stays unencrypted even though the server offers escrow. Pass at most one of `--e2ee`/`--plain`.
 - `pull` of an encrypted team asks the server for the key bundle, which comes sealed to this machine's device key. The machine opens it and imports it through the same check as `unlock --authenticated-bundle-stdin`: the snapshot chain, each identity against its key id, and the digest recomputed from the snapshots (the server's own digest is only compared). Nothing is installed unless every check passes. If it fails, `remote.sh escrow-install <team>` tries again.
-- If the key could not be sent after `connect`, `remote.sh escrow-publish <team>` sends it and starts syncing. Both commands are safe to repeat.
+- If the key could not be sent after `connect`, `remote.sh escrow-publish <team>` sends it and starts syncing. Both commands are safe to repeat. A team recorded as keeping its own key never publishes one, regardless of the server's answer. For an older connection with no recorded kind, publishing requires either that connection's matching unfinished-connect record or a server snapshot matching this computer's confirmed history; otherwise nothing is sent.
 - Rotating the key is always your own command: `key.sh rotate <team>`. Nothing in agmsg rotates a key on its own, and removing a device does not rotate it. Once the rotation is confirmed, the sync engine sends the new epoch's key and snapshot to the server (`remote.sh escrow-sync <team>` does the same by hand and is safe to repeat). A machine whose engine finds that another machine rotated the key, and that does not hold the new key yet, fetches it from the server the same way `pull` does, loads it, and goes on; messages waiting to be sent are kept meanwhile. If it cannot get the key after a few tries it says so and names `remote.sh escrow-install <team>` and `remote.sh sync start <team>`. A team connected with its own key sends nothing to the server, and `key.sh rotate` then still prints the command that shows the new key to carry by hand.
+- If the engine cannot confirm the server's copy after a known key change, status says `could not confirm that the server has this machine's newest team key` and names its next retry time. A failed confirmation is not proof that the server lacks the key; queued messages are kept. A successful confirmation removes the entry, a new engine discards its predecessor's entry, and stopped engines or entries more than five minutes past their retry time show no line. `status --json` includes a current `escrow_publish_pending` entry with a bounded reason and, when available, HTTP status/error code; response bodies and credentials are never stored in it.
 
 
 If anything fails after you approved and before the binding is recorded, the
@@ -405,6 +412,8 @@ On a host with the muse wake hook, the hook only wakes members registered with t
 
 Either way, do not start a sync engine by hand on such a host; an on-demand team needs none.
 
+When an older recovery copy has a team key, `pull` asks whether the server holds a newer confirmed copy. A newer copy is first fetched with this computer's existing device approval. If the server cannot be checked, an existing usable key and engine are kept; no approval page opens just because the server could not be reached. When the engine finds that it needs a newer key, text and JSON `remote.sh status` keep that state after it exits. Only an explicit key refusal asks for another approval. Run this installation's `remote.sh escrow-install <team>`: it asks once if needed, installs the authenticated bundle and reprocesses retained messages. Continuous sync resumes; an on-demand team keeps its next-fetch workflow. Existing keys and messages are kept.
+
 ## Extra: end-to-end encryption
 
 The remote team's encryption choice is fixed by its first connect and cannot
@@ -424,6 +433,8 @@ snapshot chain and every epoch identity:
 ```sh
 bash ~/.agents/skills/agmsg/scripts/key.sh handoff <team> --out <bundle-file>
 ```
+
+If a key rotation is still pending on machine A, handoff warns that the file carries the earlier confirmed key history. It does not include the pending key. Wait until the rotation is confirmed on that computer and export a new handoff before trying to read messages that use the newer key.
 
 Transfer that bundle to machine B through a separate trusted channel. The
 message server never distributes key material. Compare the displayed snapshot
@@ -481,6 +492,11 @@ either of its forms), or `required, no local key`. Read the line itself
 rather than assuming a two-way encrypted / not-encrypted split. A
 disconnected team's status has no `encryption:` line at all; reconnect
 first.
+
+
+When an encrypted team's engine is more than one pull page behind and messages are waiting to be sent, status shows its progress, for example: `reading earlier messages before sending: 12,000 of 30,000 read, 1 message waiting to be sent`. With no known total it says `12,000 read so far`. These entry counts start where this read began; entries also count joins and key changes. They are progress indicators, not a count of readable messages. The waiting count is only messages. A queued send shows the same reason while that engine is reading, without a completion-time promise.
+
+`status --json` includes `read_before_send` with decimal-string `entries_read`, decimal-string or null `entries_total`, and integer `messages_waiting`. The engine updates its existing cycle stamp once per applied page and removes the progress before sending. No line is shown with zero waiting, for a one-page-or-smaller gap, for a plain team, for a stopped or replaced engine, or when the progress stamp is over five minutes old. Storage drivers without an exact queued count (currently JSONL) omit the progress rather than estimate it.
 
 ## Reference
 

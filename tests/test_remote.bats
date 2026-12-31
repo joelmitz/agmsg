@@ -16,6 +16,10 @@ setup() {
   MOCK_TEAM_CIPHER_PROFILE=age-v1
   MOCK_CONNECT_STATUS=""
   export MOCK_CONNECT_STATUS
+  MOCK_CONNECT_MESSAGE=""
+  export MOCK_CONNECT_MESSAGE
+  MOCK_CONNECT_CODE=""
+  export MOCK_CONNECT_CODE
   MOCK_PULL_MIN_AVAILABLE_SEQ=""
   export PEER_SKILL_DIR=""
   # Some cases deliberately remove python3 from PATH to verify the control-plane
@@ -33,6 +37,8 @@ setup() {
   MOCK_CONNECT_NO_AGE="${MOCK_CONNECT_NO_AGE:-}" \
   MOCK_CONNECT_TEAM_NAME="${MOCK_CONNECT_TEAM_NAME:-}" \
   MOCK_CONNECT_STATUS="${MOCK_CONNECT_STATUS:-}" \
+  MOCK_CONNECT_MESSAGE="${MOCK_CONNECT_MESSAGE:-}" \
+  MOCK_CONNECT_CODE="${MOCK_CONNECT_CODE:-}" \
   MOCK_TEAM_CIPHER_PROFILE="${MOCK_TEAM_CIPHER_PROFILE-age-v1}" \
   MOCK_TEAM_FEATURES="${MOCK_TEAM_FEATURES:-}" \
   MOCK_ROSTER_SNAPSHOT_WRITE_STATUS="${MOCK_ROSTER_SNAPSHOT_WRITE_STATUS:-}" \
@@ -235,13 +241,13 @@ restart_mock_server() {
 
 skip_if_no_age() {
   command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
-    skip "age/age-keygen not installed"
+    agmsg_age_unavailable "age/age-keygen not installed"
 }
 
 # --- doctor ------------------------------------------------------------
 
 @test "remote doctor: passes when age is installed" {
-  command -v age >/dev/null 2>&1 || skip "age not installed"
+  command -v age >/dev/null 2>&1 || agmsg_age_unavailable "age not installed"
   run bash "$SCRIPTS/remote.sh" doctor
   [ "$status" -eq 0 ]
   [[ "$output" == *"age / age-keygen on PATH"* ]]
@@ -363,6 +369,73 @@ skip_if_no_age() {
   [ "$status" -ne 0 ]
   refute grep -qF 'must be https://' <<<"$output"
   grep -qF 'agmsg: connect failed' <<<"$output"
+}
+
+@test "connect: a 403 carrying the server's own sentence (over_teams_cap) shows it, not just the bare status" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="Free allows one team; upgrade to connect a second one."
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'agmsg: Free allows one team; upgrade to connect a second one.' <<<"$output"
+  grep -qF 'agmsg: connect failed' <<<"$output"
+  # Nothing half-connected: the refused connect never wrote a binding.
+  [ -z "$(_binding_field testteam remote_team_id)" ] || [ "$(_binding_field testteam remote_team_id)" = "null" ]
+}
+
+@test "connect: a 403 with no server sentence shows only the bare status, as today" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'agmsg: connect failed' <<<"$output"
+  refute grep -qF 'upgrade' <<<"$output"
+}
+
+@test "connect: the server's sentence is cut at 400 characters, never mid-word" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="$(python3 -c 'print("word " * 100)')"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  local shown
+  shown="$(grep -oE 'agmsg: (word ){1,}word?' <<<"$output" | head -1)"
+  [ -n "$shown" ]
+  [ "${#shown}" -le 407 ] # "agmsg: " prefix (7) + 400
+  [[ "$shown" != *"wor agmsg"* ]] # never cut a word in half
+}
+
+# A real ESC or C1 byte cannot be pinned through the full connect round trip:
+# _remote_json_field's sqlite3 extraction (shared by every reader of a server
+# body, not something this change touches) already rewrites a raw control
+# byte as a literal two-character "^X" caret notation before anything sees
+# it, in its own list-mode output -- a separate, pre-existing issue, not
+# refusalDetail's or this test's to fix. What DOES survive that extraction
+# intact, and so is pinned here, is a multi-byte sequence: U+2028 (the one
+# refusalDetail strips that the old bash tr never touched at all), plus
+# quotes and a backslash kept as ordinary text.
+@test "connect: the server's sentence strips U+2028 and keeps quotes/backslash as text -- the same rule refusalDetail uses, not a looser bash copy" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="$(python3 -c 'print("free plan\u2028 limit reached \"quoted\" and a \\backslash\\")')"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF 'agmsg: free plan limit reached "quoted" and a \backslash\' <<<"$output"
+  refute grep -qP '\xe2\x80\xa8' <<<"$output"
+}
+
+@test "connect: a sentence of exactly 400 characters is shown whole, not cut one short" {
+  MOCK_CONNECT_STATUS=403
+  MOCK_CONNECT_CODE=over_teams_cap
+  MOCK_CONNECT_MESSAGE="$(python3 -c 'print("a" * 400)')"
+  restart_mock_server
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -ne 0 ]
+  grep -qF "agmsg: $(python3 -c 'print("a" * 400)')" <<<"$output"
 }
 
 # --- #143: a connect that already registered must not dead-end -------------
@@ -687,6 +760,36 @@ _binding_field() {  # $1 = team, $2 = json path under remote_binding
   [ "$(_binding_field testteam disconnected_at)" != "" ]
   [ "$(_binding_field testteam disconnected_at)" != "null" ]
   [ "$(_binding_field testteam endpoint)" = "$ENDPOINT" ]
+}
+
+@test "api messages <id>: on_server follows the CURRENT binding through a real disconnect and a connect to another server" {
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  bash "$SCRIPTS/send.sh" testteam alice alice "api binding probe" >/dev/null
+  local id server remote db
+  id="$(bash "$SCRIPTS/api.sh" get teams testteam messages --agent alice --limit 1 | jq -r .id)"
+  server="$(_binding_field testteam server_instance_id)"
+  remote="$(_binding_field testteam remote_team_id)"
+  db="$(bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; agmsg_db_path testteam' _ "$SCRIPTS")"
+  # Queued: connected, nothing acknowledged yet.
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = false ]
+  # The server acknowledges it (the row the real prepare reserved, now carrying a server sequence).
+  SKILL_DIR="$TEST_SKILL_DIR" bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load
+    printf "%s\n" "{\"type\":\"sync_prepare\",\"envelope_v\":1,\"cipher\":\"none\",\"key_id\":null,\"max_blob_bytes\":1048576,\"allow_new\":true}" |
+      storage_sync_prepare_push testteam "$2" "$3" 1 100 >/dev/null' _ "$SCRIPTS" "$server" "$remote"
+  sqlite3 "$db" "UPDATE sync_messages SET server_seq='9' WHERE local_id='$id' AND direction='push';"
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = true ]
+  # Disconnected: not synced, whatever the old rows say.
+  run bash "$SCRIPTS/remote.sh" disconnect testteam
+  [ "$status" -eq 0 ]
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = null ]
+  # Connected again, to another server at the same address: the old acknowledgement is about the old server.
+  run curl -sS "$ENDPOINT/_test/rotate-server-id"
+  [ "$status" -eq 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" testteam
+  [ "$status" -eq 0 ]
+  [ "$(_binding_field testteam server_instance_id)" != "$server" ]
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$id" | jq -c .on_server)" = false ]
 }
 
 @test "set-endpoint: a legacy binding without a revision still cannot overwrite a concurrent disconnect (#739)" {
@@ -1432,6 +1535,40 @@ _drop_local_member() {
   run bash "$SCRIPTS/remote.sh" status testteam
   [ "$status" -eq 0 ]
   [[ "$output" == *"encryption: age-v1, key present"* ]]
+}
+
+@test "status (text and JSON) counts messages sealed with an older key on their own line, and never a missing-key row" {
+  skip_if_no_age
+  local cfg server remote row n
+  run bash "$SCRIPTS/remote.sh" connect --endpoint "$ENDPOINT" --e2ee testteam
+  [ "$status" -eq 0 ]
+  cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  server=$(jq -r '.remote_binding.server_instance_id' "$cfg")
+  remote=$(jq -r '.remote_binding.remote_team_id' "$cfg")
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$(printf '%s\n' "$output" | grep -c -F "messages not shown")" -eq 0 ]
+  [ "$(bash "$SCRIPTS/remote.sh" status testteam --json | jq -r '.messages_sealed_with_older_key')" = 0 ]
+  for n in 1 2; do
+    row=$(jq -nc --arg seq "9$n" --arg id "550e8400-e29b-41d4-a716-4466554400f$n" '
+      {type:"sync_pull_message",server_seq:$seq,id:$id,server_received_at:"2026-07-20T13:05:00.000000Z",
+       envelope:{v:1,cipher:"age-v1",key_id:"epoch-1",blob:"YWdl"},
+       status:"policy_violation",reason:"key-older-than-in-force",policy_revision:"0",local_security_revision:"0"}')
+    printf '%s\n%s\n' "$row" "$(jq -nc --arg n "9$n" '{type:"sync_pull_cursor",next_after:$n}')" |
+      bash "$SCRIPTS/internal/storage-sync-driver.sh" apply testteam "$server" "$remote" 1 >/dev/null
+  done
+  row=$(jq -nc '{type:"sync_pull_message",server_seq:"93",id:"550e8400-e29b-41d4-a716-4466554400f3",
+     server_received_at:"2026-07-20T13:05:00.000000Z",envelope:{v:1,cipher:"age-v1",key_id:"epoch-2",blob:"YWdl"},
+     status:"pending_key",reason:"age identity missing",policy_revision:"0",local_security_revision:"0"}')
+  printf '%s\n%s\n' "$row" '{"type":"sync_pull_cursor","next_after":"93"}' |
+    bash "$SCRIPTS/internal/storage-sync-driver.sh" apply testteam "$server" "$remote" 1 >/dev/null
+  # A key change is known here (a journal line): only then is the store asked.
+  printf '%s\n' '{"type":"key_rotated","id":"018f0000-0000-7000-8000-0000000000a1","epoch":"1","key_id":"epoch-2","fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","at":"2026-07-30T00:00:00Z"}' \
+    >> "$TEST_SKILL_DIR/teams/testteam/roster.jsonl"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s\n' "$output" | grep -q -F "messages not shown: 2 (sent with an older key after the key was changed)"
+  printf '%s\n' "$output" | grep -q -F "encryption: age-v1, key present"
+  [ "$(bash "$SCRIPTS/remote.sh" status testteam --json | jq -r '.messages_sealed_with_older_key')" = 2 ]
 }
 
 @test "connect --e2ee: one engine cycle accepts an endpoint outside the plaintext allowlist" {
@@ -2699,6 +2836,48 @@ PY_BIND
     "Open your agent and invoke its installed '$cmd_name' command, then join with a new agent name."
   refute grep -qF -- "No members are known here yet." <<<"$output"
   refute grep -qF -- "not yet usable for joining" <<<"$output"
+}
+
+@test "remote pull: a stream that carried the roster prints no next-step line when the caller has taken the guidance on" {
+  # The positive control for the warning asserted in "clones a team". Without a
+  # pull that DOES materialise a roster, a warning printed on every pull and one
+  # printed on the right pulls look identical.
+  #
+  # Both knobs are needed and neither is incidental: MIXED supplies the roster
+  # events, and the plain profile keeps this out of the locked branch, which
+  # prints neither message. (Setting only MIXED lands in that branch -- which is
+  # how this control was found to be measuring nothing.)
+  MOCK_PULL_MIXED=1
+  MOCK_TEAM_CIPHER_PROFILE=none
+  restart_mock_server
+
+  AGMSG_OPERATOR_GUIDANCE=caller run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" named
+  [ "$status" -eq 0 ]
+  local cfg
+  cfg="$TEST_SKILL_DIR/teams/named/config.json"
+  # The premise of the control, asserted rather than assumed: this machine can
+  # name members. If the fixture ever stops carrying them, this fails here
+  # instead of silently turning the rest into a test of the empty case.
+  [ "$(sqlite_mem "SELECT COUNT(*) FROM json_each(
+      json_extract(readfile('$(rf "$cfg")'), '\$.agents'));")" -eq 7 ]
+
+  local cmd_name
+  cmd_name="$(basename "$TEST_SKILL_DIR")"
+  printf '%s\n' "$output" | grep -q -F -- "This team is now local and ready for normal use."
+  refute grep -qF -- "Open your agent and invoke its installed" <<<"$output"
+  refute grep -qF -- "No members are known here yet." <<<"$output"
+  refute grep -qF -- "not yet usable for joining" <<<"$output"
+}
+
+@test "remote pull: an empty roster under caller-owned guidance keeps the facts and prints no re-run or join advice" {
+  MOCK_TEAM_CIPHER_PROFILE=none
+  restart_mock_server
+  AGMSG_OPERATOR_GUIDANCE=caller run bash "$SCRIPTS/remote.sh" pull --endpoint "$ENDPOINT" --team-id "$PULL_TEAM_ID" emptycaller
+  [ "$status" -eq 0 ]
+  grep -qF 'No members are known here yet.' <<<"$output"
+  grep -qF 'not yet usable for joining' <<<"$output"
+  refute grep -qF 'Re-run:' <<<"$output"
+  refute grep -qF 'and join once it lists the members you expect.' <<<"$output"
 }
 
 @test "remote pull: an encrypted team with NO messages is still recorded as encrypted" {
@@ -4800,6 +4979,123 @@ pushed_with() {
     jq --arg text "$1" '[.messages[] | select((.envelope.blob | @base64d | fromjson | .body? // "") == $text)] | length'
 }
 
+# --- a push in the middle of a paged round, through the engine and the real storage driver --------------------
+# After the next round every server sequence up to the cursor has a row (sync_messages or sync_quarantine), no
+# sequence has two, and the message pushed from here is in the local history once and on the server once.
+
+_db() { bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; agmsg_db_path testteam' _ "$SCRIPTS"; }
+_cursor() { sqlite3 "$(_db)" "SELECT transport_cursor FROM sync_bindings;" | tr -d '\r' | head -1; }
+
+# The sequences up to the cursor that have no row in sync_messages or sync_quarantine, comma separated.
+_missing() {
+  sqlite3 "$(_db)" "
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<$(_cursor))
+    SELECT COALESCE(group_concat(i),'') FROM n
+     WHERE NOT EXISTS(SELECT 1 FROM sync_messages m WHERE CAST(m.server_seq AS INTEGER)=n.i)
+       AND NOT EXISTS(SELECT 1 FROM sync_quarantine q WHERE CAST(q.server_seq AS INTEGER)=n.i);" | tr -d '\r'
+}
+# The sequences of roster records (member announcements), which the roster driver applies and no message table holds.
+_roster_seqs() {
+  { curl -sS "$ENDPOINT/_test/pushed" |
+      jq -r '.messages[] | select((.envelope.blob | @base64d | fromjson | has("kind"))) | .server_seq'
+    curl -sS "$ENDPOINT/_test/injected-roster" | jq -r '.seqs[]'; } | sort -n | paste -sd, -
+}
+# Every roster record of the stream, the ones this computer pushed and the ones it read from others, is a
+# roster_synced record in the team's roster journal, and has no row in either message table.
+_roster_journal_has_all() {
+  local seq
+  for seq in $(_roster_seqs | tr ',' ' '); do
+    jq -e --arg s "$seq" 'select(.type=="roster_synced" and .server_seq==$s)' "$TEST_SKILL_DIR/teams/testteam/roster.jsonl" >/dev/null || {
+      echo "no roster_synced record for $seq" >&2; return 1; }
+  done
+}
+# Duplicates, in the union of sync_messages and sync_quarantine: one sequence naming two wire ids, one wire id on
+# two sequences (the same (sequence, wire id) pair in both tables is the normal pair of an imported message and is
+# counted once), then a sequence held twice within sync_messages itself.
+_twice() {
+  sqlite3 "$(_db)" "
+    WITH pairs AS (SELECT CAST(server_seq AS INTEGER) s, wire_id w FROM sync_messages WHERE server_seq IS NOT NULL
+                   UNION SELECT CAST(server_seq AS INTEGER), wire_id FROM sync_quarantine)
+    SELECT (SELECT COUNT(*) FROM (SELECT s FROM pairs GROUP BY s HAVING COUNT(*)>1))
+         + (SELECT COUNT(*) FROM (SELECT w FROM pairs GROUP BY w HAVING COUNT(*)>1));
+    SELECT COALESCE(SUM(c-1),0) FROM (SELECT COUNT(*) c FROM sync_messages
+      WHERE server_seq IS NOT NULL GROUP BY server_seq HAVING COUNT(*)>1);" | tr -d '\r' | tr '\n' ' '
+}
+# The newest sequence the server holds: what clients pushed plus what the fixture stored for other computers.
+_server_head() {
+  echo $(( $(curl -sS "$ENDPOINT/_test/pushed" | jq '.messages | length') + $(curl -sS "$ENDPOINT/_test/injected-roster" | jq '.injected') ))
+}
+# How many times a text is in the local history of the team.
+_history_count() {
+  bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; storage_history testteam' _ "$SCRIPTS" |
+    jq -s --arg t "$1" '[.[] | select(.body == $t)] | length'
+}
+_complete() {
+  # The cursor has read to the end of the server's stream: the backlog, the own copy of the push, everything.
+  [ "$(_cursor)" -eq "$(_server_head)" ] || { echo "cursor $(_cursor), server head $(_server_head)" >&2; return 1; }
+  _roster_journal_has_all
+  # Within sync_messages no sequence and no wire id is held twice (a sequence may be in sync_quarantine as well:
+  # that is the normal pair of an imported message, not a second copy).
+  # A sequence with no row must be a roster record (those the roster driver applies, and that this computer pushed
+  # itself, have no message row); every other sequence up to the cursor has one.
+  local seq roster=",$(_roster_seqs),"
+  for seq in $(_missing | tr ',' ' '); do
+    case "$roster" in *",$seq,"*) ;; *) echo "no row for $seq, which is not a roster record (roster: $roster; cursor $(_cursor))" >&2; return 1 ;; esac
+  done
+  [ "$(_twice)" = "0 0 " ]
+}
+
+@test "paged round with a push in the middle: the acknowledgement arrives" {
+  fetch_team
+  # A roster record (a member joined) sits in the middle of the pages, at the 120th place.
+  curl -sS "$ENDPOINT/_test/inject?count=250&body=first&roster_at=119" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam bob carol "mine A" --force >/dev/null || true
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  [ "$status" -eq 0 ]
+  [ "$(_cursor)" -ge 251 ]
+  _complete
+  [ "$(pushed_with 'mine A')" -eq 1 ]
+  [ "$(_history_count 'mine A')" -eq 1 ]
+  [ "$(sqlite3 "$(_db)" "SELECT COUNT(*) FROM sync_messages WHERE direction='push' AND server_seq IS NULL;" | tr -d '\r')" -eq 0 ]
+}
+
+@test "paged round with a push in the middle: the acknowledgement is lost, the message is stored once and every sequence has a row" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/inject?count=250&body=first&roster_at=119" >/dev/null
+  # send on a fetch team runs a bounded round (pull, then push) itself: the knob goes in first. The engine retries a
+  # cut connection, so the reply is lost on every try of that round (count 6), not on the first alone.
+  curl -sS "$ENDPOINT/_test/push-drop-reply?count=6" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam bob carol "mine B" --force >/dev/null || true
+  [ "$(pushed_with 'mine B')" -eq 1 ]
+  # The server stored it and the reply was lost: the rows of that push have no sequence yet.
+  [ "$(sqlite3 "$(_db)" "SELECT COUNT(*) FROM sync_messages WHERE direction='push' AND server_seq IS NULL;" | tr -d '\r')" -ge 1 ]
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  [ "$status" -eq 0 ]
+  _complete
+  [ "$(pushed_with 'mine B')" -eq 1 ]
+  [ "$(_history_count 'mine B')" -eq 1 ]
+  [ "$(sqlite3 "$(_db)" "SELECT COUNT(*) FROM sync_messages WHERE direction='push' AND server_seq IS NULL;" | tr -d '\r')" -eq 0 ]
+}
+
+@test "paged round with a push in the middle: another computer's message stored between the last page and the push" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/inject?count=250&body=first&roster_at=119" >/dev/null
+  # The round of the send reads the 250 first, then pushes; two messages of another computer land in between.
+  curl -sS "$ENDPOINT/_test/inject-on-next-push?count=2&body=between" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam bob carol "mine C" --force >/dev/null || true
+  run bash "$SCRIPTS/remote.sh" fetch --bound 30 testteam
+  [ "$status" -eq 0 ]
+  _complete
+  [ "$(pushed_with 'mine C')" -eq 1 ]
+  [ "$(_history_count 'mine C')" -eq 1 ]
+  [ "$(_history_count 'between 0')" -eq 1 ]
+  [ "$(_history_count 'between 1')" -eq 1 ]
+  # The two messages stored between the last page and the push were read by the next round, once each.
+  [ "$(sqlite3 "$(_db)" "SELECT COUNT(*) FROM sync_messages WHERE direction='pull';" | tr -d '\r')" -eq 251 ]
+}
+
 @test "remote fetch: one round trip sends what is queued and says so" {
   fetch_team
   bash "$SCRIPTS/send.sh" testteam alice bob "queued before the fetch" --force >/dev/null || true
@@ -4810,6 +5106,36 @@ pushed_with() {
   # Nothing is left behind: no lock file, no engine.
   [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock" ]
   [ ! -e "$TEST_SKILL_DIR/run/remote-sync.testteam.pid" ]
+}
+
+@test "remote fetch: a real 413 over_capacity from the server records the refusal (not a hand-written record) and the next round clears it" {
+  fetch_team
+  # Arms the next 3 POST /v1/messages (no restart, no re-registration: the
+  # same live server, so this is the real client round trip against a real
+  # refusal, not a fixture that hand-writes the client's own refusal file).
+  curl -sS "$ENDPOINT/_test/push-fail-next?count=3&status=413&code=over_capacity&message=$(
+    node -e 'process.stdout.write(encodeURIComponent("Free allows 100 messages; delete some or upgrade."))'
+  )" >/dev/null
+  # send.sh's OWN bounded round trip (a fetch-mode team never waits on an
+  # engine) is what hits the refusal here, not a separate `fetch` call --
+  # the same real `once` path send/inbox already run in the ordinary case.
+  run bash "$SCRIPTS/send.sh" testteam alice bob "queued before the fetch" --force
+  [ "$status" -eq 0 ]
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
+  local refusal="$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+  [ -f "$refusal" ]
+  grep -qF '"code":"over_capacity"' "$refusal"
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' "$refusal"
+  run bash "$SCRIPTS/send.sh" testteam alice bob "another message, still queued"
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
+  run bash "$SCRIPTS/inbox.sh" testteam bob
+  grep -qF 'Free allows 100 messages; delete some or upgrade.' <<<"$output"
+  # Space frees: 3 refusals were armed and the send/send/inbox rounds above
+  # spent all 3 (each is its own real round trip on a fetch-mode team), so
+  # this 4th round is the one that lands.
+  run bash "$SCRIPTS/send.sh" testteam alice bob "sent normally now" --json
+  grep -qF '"on_server":true' <<<"$output"
+  [ ! -f "$refusal" ]
 }
 
 @test "remote fetch: on a server that lists roster-snapshot the round trip checks the snapshot and says nothing when it is current" {
@@ -4902,6 +5228,36 @@ pushed_with() {
   grep -qF "is being started by another command" <<<"$output"
   grep -qF '"token":"old"' "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
   # A takeover directory older than 30 s is itself stale.
+  touch -t 202601010000 "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
+  run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 0 ]
+  [ ! -e "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover" ]
+}
+
+@test "remote fetch: a mkdir that reports success for an existing directory does not let a second taker through the take-over" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run" "$BATS_TEST_TMPDIR/lying-bin"
+  printf '{"format":1,"team":"testteam","pid":999999,"token":"old","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  # another taker is inside the take-over: its directory and its marker
+  mkdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
+  : > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover/.owner"
+  # a mkdir that says yes to a directory that is already there (uutils, racing callers)
+  printf '#!/bin/bash\nexec %q -p "$@"\n' "$(command -v mkdir)" > "$BATS_TEST_TMPDIR/lying-bin/mkdir"
+  chmod +x "$BATS_TEST_TMPDIR/lying-bin/mkdir"
+  PATH="$BATS_TEST_TMPDIR/lying-bin:$PATH" run bash "$SCRIPTS/remote.sh" fetch testteam
+  [ "$status" -eq 75 ]
+  grep -qF "is being started by another command" <<<"$output"
+  grep -qF '"token":"old"' "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+}
+
+@test "remote fetch: a take-over directory left without its marker is cleared once it is old, and the stale lock is then replaced" {
+  fetch_team
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf '{"format":1,"team":"testteam","pid":999999,"token":"old","host":"x","started_at":"2026-12-01T00:00:00Z","command":"remote.sh fetch testteam"}\n' \
+    > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock"
+  mkdir "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
+  : > "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover/.owner"
   touch -t 202601010000 "$TEST_SKILL_DIR/run/remote-fetch.testteam.lock.takeover"
   run bash "$SCRIPTS/remote.sh" fetch testteam
   [ "$status" -eq 0 ]
@@ -5016,6 +5372,26 @@ pushed_with() {
   [ "$(pushed_with "ack unreadable")" -eq 1 ]
   grep -qF "whether the server has it is unknown" <<<"$output"
   refute grep -qF "(on the server)" <<<"$output"
+}
+
+@test "send --json on a fetch team: true when the server took it, false when queued, null when the record cannot be read" {
+  fetch_team
+  run bash -c 'bash "$1/send.sh" testteam alice bob "json to the server" --json 2>"$2"' _ "$SCRIPTS" "$BATS_TEST_TMPDIR/e1"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s\n' "$output" | wc -l | tr -d ' ')" -eq 1 ]
+  [ "$(printf '%s' "$output" | jq -c .on_server)" = true ]
+  [ "$(printf '%s' "$output" | jq -r .id)" = "$(bash "$SCRIPTS/api.sh" get teams testteam messages --limit 1 | jq -r .id)" ]
+  grep -qF "Sent to bob in team testteam (on the server)" "$BATS_TEST_TMPDIR/e1"
+  # The answer a later lookup gives is the same.
+  [ "$(bash "$SCRIPTS/api.sh" get teams testteam messages "$(printf '%s' "$output" | jq -r .id)" | jq -c .on_server)" = true ]
+  _fail_ack_lookup_shim
+  PATH="$BATS_TEST_TMPDIR/shim:$PATH" run bash -c 'bash "$1/send.sh" testteam alice bob "json ack unreadable" --json 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -c .on_server)" = null ]
+  mock_signal TERM; wait "$MOCK_SERVER_PID" 2>/dev/null || true
+  run bash -c 'bash "$1/send.sh" testteam alice bob "json while the server is down" --json 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq -c .on_server)" = false ]
 }
 
 _dot_backup_fixture() {
@@ -5315,6 +5691,49 @@ STUB
   refute grep -qF "No new messages." <<<"$output"
 }
 
+# A slow read-state answer: the bound (4 s) ends the round and nothing more is asked of the server in that
+# round. Wall time and the number of read-state requests are both counted. The time limit is 8 s: one wait
+# of the bound plus a slow machine passes, two waits (4 s + 4 s, a second read-state or flush) do not.
+read_state_posts() { curl -sS "$ENDPOINT/_test/read-state-posts" | jq '.posts | length'; }
+
+@test "inbox on a fetch team with a slow read-state answer ends near its bound and asks the server only a few times" {
+  fetch_team
+  bash "$SCRIPTS/send.sh" testteam bob alice "already here" >/dev/null
+  curl -sS "$ENDPOINT/_test/read-state-delay?seconds=30" >/dev/null
+  before="$(read_state_posts)"
+  SECONDS=0
+  AGMSG_INBOX_FETCH_SECONDS=4 run bash "$SCRIPTS/inbox.sh" testteam alice
+  took=$SECONDS
+  [ "$status" -eq 0 ]
+  [ "$(( $(read_state_posts) - before ))" -le 1 ]
+  grep -qF "already here" <<<"$output"
+  # One bounded step, not two: the read mark was put off by the round, so no read-flush follows.
+  [ "$took" -lt 8 ]
+  grep -qF "read here, not confirmed to the sender yet (timed out after 4 s (bound 4 s))" <<<"$output"
+  # An idle round after it: nothing new, the same bound.
+  before="$(read_state_posts)"
+  SECONDS=0
+  AGMSG_INBOX_FETCH_SECONDS=4 run bash "$SCRIPTS/inbox.sh" testteam alice
+  took=$SECONDS
+  [ "$status" -eq 0 ]
+  [ "$(( $(read_state_posts) - before ))" -le 1 ]
+  [ "$took" -lt 8 ]
+}
+
+@test "inbox on a fetch team with mail still queued and a slow read-state answer also ends near its bound" {
+  fetch_team
+  curl -sS "$ENDPOINT/_test/push-fail-next?count=20&status=413&code=over_capacity&message=full" >/dev/null
+  bash "$SCRIPTS/send.sh" testteam alice bob "stays queued" --force >/dev/null || true
+  bash "$SCRIPTS/send.sh" testteam bob alice "already here" >/dev/null
+  curl -sS "$ENDPOINT/_test/read-state-delay?seconds=30" >/dev/null
+  SECONDS=0
+  AGMSG_INBOX_FETCH_SECONDS=4 run bash "$SCRIPTS/inbox.sh" testteam alice
+  took=$SECONDS
+  [ "$status" -eq 0 ]
+  grep -qF "already here" <<<"$output"
+  [ "$took" -lt 8 ]
+}
+
 @test "inbox on a fetch team whose check finished and found nothing still says no new messages" {
   fetch_team
   run bash "$SCRIPTS/inbox.sh" testteam alice
@@ -5403,7 +5822,7 @@ STUB
   kill "$MOCK_SERVER_PID"; wait "$MOCK_SERVER_PID" 2>/dev/null || true
   run bash "$SCRIPTS/remote.sh" fetch testteam
   [ "$status" -ne 0 ]
-  grep -qF "fetch failed (ECONNREFUSED)" <<<"$output"
+  grep -qF "fetch failed (ECONNREFUSED, connecting)" <<<"$output"
   refute grep -qF "$ENDPOINT" <<<"$output"
 }
 

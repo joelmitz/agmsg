@@ -31,9 +31,30 @@ agmsg_fetch_lock_live() {
   pid="${BASH_REMATCH[1]}"
   if ! declare -F _agmsg_pid_alive_local >/dev/null 2>&1; then
     # shellcheck source=instance-id.sh
-    . "$_AGMSG_FETCH_TEAM_DIR/instance-id.sh" 2>/dev/null || return 0
+    . "$_AGMSG_FETCH_TEAM_DIR/instance-id.sh" 2>/dev/null || { ps -p "$pid" >/dev/null 2>&1; return; }
   fi
   _agmsg_pid_alive_local "$pid"
+}
+
+# How long the key step may run, in seconds. A plain shell variable assigned at load, not read from the
+# environment: a test shell sets it after sourcing this file.
+_agmsg_key_step_limit=25
+
+# The key step runs as its own process group (job control gives a background job its own group). The group
+# holds the step AND a sleeper that kills the whole group at the limit, so the limit holds whoever dies: the
+# caller only waits for the group's end, and if the caller is stopped (agmsgd stops a delivery after its own
+# timeout) the sleeper still ends the step. No daemon and no file are kept; a group that finished early
+# takes its sleeper down with it. KILL, not TERM: the install is atomic (temp + link or rename), so a cut
+# leaves no half key, and a step that ignores TERM cannot outlive its limit.
+_agmsg_run_key_step() {
+  local remote="$1" team="$2" limit="$3"
+  bash -c '
+    AGMSG_FETCH_KEY_WAIT=1 bash "$1" escrow-sync "$2" --fetch 3>&- 4>&- & step=$!
+    ( trap '"'"'kill "$nap" 2>/dev/null; exit 0'"'"' TERM; sleep "$3" 3>&- 4>&- & nap=$!; wait "$nap"; kill -KILL 0 ) 3>&- 4>&- & dog=$!
+    wait "$step"; rc=$?
+    kill "$dog" 2>/dev/null; wait "$dog" 2>/dev/null
+    exit "$rc"
+  ' _ "$remote" "$team" "$limit"
 }
 
 # agmsg_fetch_round <team> <seconds>
@@ -46,8 +67,12 @@ agmsg_fetch_round() {
   local team="$1" seconds="$2" remote="$_AGMSG_FETCH_TEAM_DIR/../remote.sh" out="" err_file rc=0 line=""
   local root="${AGMSG_SYNC_CONNECTION_DIR:-$_AGMSG_FETCH_TEAM_DIR/../..}" started="$SECONDS" left
   AGMSG_FETCH_REASON=""
+  AGMSG_FETCH_MARKS_OWED=0
   [ -f "$remote" ] || { AGMSG_FETCH_REASON="remote.sh is not installed here"; return 1; }
   err_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-round.XXXXXX")" || { AGMSG_FETCH_REASON="no temporary file could be made"; return 1; }
+  local flags_file
+  flags_file="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-flags.XXXXXX")" || flags_file=""
+  export AGMSG_FETCH_FLAGS_FILE="$flags_file"
   out="$(bash "$remote" fetch "$team" --bound "$seconds" --no-keys 2>"$err_file")" || rc=$?
   # Another fetch of this team (agmsgd's tick, another seat) holds the team's
   # fetch lock: wait, within this call's own bound, for it to finish, then run
@@ -63,9 +88,55 @@ agmsg_fetch_round() {
       out="$(bash "$remote" fetch "$team" --bound "$left" --no-keys 2>"$err_file")" || rc=$?
     fi
   fi
+  # 18: the one-shot engine says a newer team key is needed. This round trip left the key step out for speed,
+  # so run it once, here, and repeat the round trip once. The key step has its OWN limit (25 s, not part of
+  # the command's bound: a read with 5 s would stop it every time and the host would never get the key),
+  # and the repeated round trip gets a fresh bound of the command's own size. It runs only on that stated
+  # status, so an ordinary round trip pays nothing for it. No approval page
+  # is opened from here (escrow-sync --fetch never asks for one). When the key step fails, its own
+  # reason is what the person reads.
+  local key_reason="" key_err="" key_rc=0
+  if [ "$rc" -eq 18 ]; then
+    if key_err="$(mktemp "${TMPDIR:-/tmp}/agmsg-fetch-key.XXXXXX")"; then
+      # It runs in the background and is stopped at its own limit (its own network calls end by their own
+      # limits afterwards).
+      set -m
+      _agmsg_run_key_step "$remote" "$team" "$_agmsg_key_step_limit" >/dev/null 2>"$key_err" 3>&- 4>&- &
+      local key_pid=$!
+      set +m
+      wait "$key_pid" || key_rc=$?
+      # Killed by its own sleeper at the limit: say so.
+      if [ "$key_rc" -eq 137 ]; then
+        key_rc=124
+        echo "the key step did not finish within its limit (${_agmsg_key_step_limit} s)" >> "$key_err"
+      fi
+      while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || key_reason="$line"; done < "$key_err"
+      rm -f "$key_err"
+      key_reason="${key_reason#agmsg: }"
+      case "$key_reason" in *agsy_*) key_reason="${key_reason%%agsy_*}(address withheld)" ;; esac
+      if [ "$key_rc" -eq 10 ]; then
+        rc=0
+        out="$(bash "$remote" fetch "$team" --bound "$seconds" --no-keys 2>"$err_file")" || rc=$?
+        key_reason=""
+      elif [ "$key_rc" -ne 0 ] && [ -z "$key_reason" ]; then
+        key_reason="the key step failed (exit $key_rc)"
+      fi
+    fi
+  fi
   while IFS= read -r line || [ -n "$line" ]; do [ -z "$line" ] || AGMSG_FETCH_REASON="$line"; done < "$err_file"
   rm -f "$err_file"
   AGMSG_FETCH_REASON="${AGMSG_FETCH_REASON#agmsg: }"
+  # The mail was read to the end but the bound ran out while this machine's read marks were on their way:
+  # they go with the next round trip, and a caller does not start another bounded step for them. Read for
+  # the two successful endings (0, and 3 with outgoing mail still queued).
+  if [ -n "$flags_file" ]; then
+    if [ -s "$flags_file" ] && { [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; }; then
+      AGMSG_FETCH_MARKS_OWED=1
+      AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)"
+    fi
+    rm -f "$flags_file"
+  fi
+  unset AGMSG_FETCH_FLAGS_FILE
   case "$rc" in
     0)
       case "$out" in
@@ -74,7 +145,18 @@ agmsg_fetch_round() {
       AGMSG_FETCH_REASON="the round trip finished but did not confirm that nothing is left unsent"
       return 1 ;;
     75) AGMSG_FETCH_REASON="another fetch of this team is running" ;;
+    # 4: the server was reached; this computer is still reading older messages (a long backlog, read a page at a
+    # time inside the bound). AGMSG_FETCH_BEHIND is the number still to read.
+    4) AGMSG_FETCH_BEHIND=""
+       [[ "$AGMSG_FETCH_REASON" =~ about\ ([0-9]+)\ to\ go ]] && AGMSG_FETCH_BEHIND="${BASH_REMATCH[1]}"
+       AGMSG_FETCH_REASON="this computer first reads what it missed (about ${AGMSG_FETCH_BEHIND:-many} messages to go)" ;;
     14) AGMSG_FETCH_REASON="timed out after ${seconds} s (bound ${seconds} s)" ;;
+    18) if [ -n "$key_reason" ]; then
+          case "$key_rc:$key_reason" in
+            11:*|16:*|1:"This computer needs a newer key for this team. If the team keeps its own key, on a computer that has it, run: bash <that-install>/scripts/key.sh handoff "*) AGMSG_FETCH_REASON="$key_reason" ;;
+            *) AGMSG_FETCH_REASON="a newer team key is needed and could not be fetched: $key_reason" ;;
+          esac
+        fi ;;
     *) [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip failed (exit $rc)" ;;
   esac
   return "$rc"

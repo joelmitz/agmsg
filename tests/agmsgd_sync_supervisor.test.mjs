@@ -805,6 +805,40 @@ test('a fetch team names the same states as the engine: awaiting_unlock, removed
   assert.equal(h.spawned.length, 3, 'a removed device is not asked again until it reconnects');
 });
 
+test('a fetch team waiting for its key tries again at once when a key install records a restart request, and starts no engine', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(12);
+  assert.equal(h.state('od').state, 'awaiting_unlock');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'no request: it waits for the retry window');
+  // the key install asks for a retry (the same file an engine team's install writes)
+  mkdirSync(path.join(h.root, 'run', 'sync-supervisor'), { recursive: true });
+  writeFileSync(path.join(h.root, 'run', 'sync-supervisor', 'od.restart'), `${new Date().toISOString()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'the request ends the wait: one on-demand round trip');
+  assert.match(h.spawned[1].args.join(' '), /fetch/);
+  assert.doesNotMatch(h.spawned[1].args.join(' '), /\brun\b/, 'a round trip, not an engine');
+  h.spawned[1].child.die(0);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'one request is served once: the next round trip is the ordinary tick, not another request');
+});
+
+test('a restart request that arrives inside the tick throttle is kept, and served at the next poll that may run', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(12);
+  assert.equal(h.state('od').state, 'awaiting_unlock');
+  mkdirSync(path.join(h.root, 'run', 'sync-supervisor'), { recursive: true });
+  writeFileSync(path.join(h.root, 'run', 'sync-supervisor', 'od.restart'), `${new Date().toISOString()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'inside the tick throttle nothing starts yet');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'the request was kept, not lost');
+});
+
 test('a round trip that outlives its bound is ended, and one for a team switched back to the engine is ended too', async (t) => {
   const h = fetchHarness(t);
   await h.supervisor.pollOnce();
@@ -1268,13 +1302,14 @@ test('stale lock break preserves a successor lock if the holder changes between 
     cmdlineOf: () => '',
     limits: {
       breakStaleLock: (libPath, dir) => {
-        // First confirm _agmsg_lock_holder_gone sees the old dead holder, then swap in a live
-        // successor BEFORE _agmsg_lock_break_dead claims and re-checks the holder.
+        // The first look of _agmsg_lock_break_stale sees the old dead holder; the live successor's
+        // record is swapped in at the move that claims the marker, BEFORE the second judgement.
         const script = [
           'source "$1" || exit 1',
-          '_agmsg_lock_holder_gone "$2" || exit 2',
-          'printf "%s" "$3" > "$2.holder"',
-          '_agmsg_lock_break_dead "$2" && exit 4',
+          'live="$3"; dir="$2"; swapped=0',
+          'mv() { if [ "$swapped" = 0 ]; then swapped=1; printf "%s" "$live" > "$dir.holder"; fi; command mv "$@"; }',
+          "_agmsg_lock_break_stale \"$2\" \"token J\npid $$\n\" J && exit 4",
+          '[ "$swapped" = 1 ] || exit 2',
           'exit 0',
         ].join('; ');
         checkDone = new Promise((resolve) => {
@@ -1338,16 +1373,17 @@ test('Windows tasklist failures and inconclusive outputs preserve agmsgd locks',
     writeFileSync(path.join(lockDir, '.owner'), '');
     writeFileSync(`${lockDir}.holder`, `token t\npid 4242\ncommand agmsgd\nhost ${hostname()}\n`);
     const env = { ...process.env, MSYSTEM: 'MINGW64', PATH: `${binDir}:${process.env.PATH}` };
-    const gone = spawnSync('bash', ['-c', 'source "$1" && _agmsg_lock_holder_gone "$2"', '_', libPath, lockDir], { env, encoding: 'utf8' });
-    const brk = spawnSync('bash', ['-c', 'source "$1" && _agmsg_lock_break_dead "$2"', '_', libPath, lockDir], { env, encoding: 'utf8' });
+    const gone = spawnSync('bash', ['-c', 'source "$1" && _agmsg_lock_load_liveness && _agmsg_lock_judge_gone "$2.holder" "$2/.owner"', '_', libPath, lockDir], { env, encoding: 'utf8' });
+    const brk = spawnSync('bash', ['-c', 'source "$1" && _agmsg_lock_break_stale "$2" "$3" J', '_', libPath, lockDir, 'token J\n'], { env, encoding: 'utf8' });
     if (m.expectGone) {
-      assert.equal(gone.status, 0, `${m.name}: _agmsg_lock_holder_gone should report dead`);
-      assert.equal(brk.status, 0, `${m.name}: _agmsg_lock_break_dead should break dead lock`);
-      assert.equal(existsSync(lockDir), false, `${m.name}: lock dir should be removed`);
+      assert.equal(gone.status, 0, `${m.name}: _agmsg_lock_judge_gone should report dead`);
+      assert.equal(brk.status, 0, `${m.name}: _agmsg_lock_break_stale should take the dead lock over`);
+      assert.equal(readFileSync(path.join(lockDir, '.owner'), 'utf8'), 'token J\n', `${m.name}: the marker names the new owner`);
     } else {
-      assert.notEqual(gone.status, 0, `${m.name}: _agmsg_lock_holder_gone must preserve lock`);
-      assert.notEqual(brk.status, 0, `${m.name}: _agmsg_lock_break_dead must preserve lock`);
+      assert.notEqual(gone.status, 0, `${m.name}: _agmsg_lock_judge_gone must preserve lock`);
+      assert.notEqual(brk.status, 0, `${m.name}: _agmsg_lock_break_stale must preserve lock`);
       assert.equal(existsSync(lockDir), true, `${m.name}: lock dir must remain`);
+      assert.equal(readFileSync(path.join(lockDir, '.owner'), 'utf8'), '', `${m.name}: the marker must be untouched`);
       assert.equal(existsSync(`${lockDir}.holder`), true, `${m.name}: holder must remain`);
     }
   }

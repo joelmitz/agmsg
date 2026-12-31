@@ -8,13 +8,16 @@ Covers /v1/connect, /v1/capabilities, /v1/members, /v1/messages and
 server is the permission, the same as the real one (docs/design/remote-sync.md).
 """
 import hashlib
+import base64
 import json
 import os
+import socket
 import secrets
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer, ThreadingMixIn
 
@@ -35,6 +38,11 @@ CONNECT_TEAM_NAME = os.environ.get("MOCK_CONNECT_TEAM_NAME", "")
 # hermetic -- the alternative, pointing the client at a port nobody is listening
 # on, depends on a port being free, which no test owns.
 CONNECT_STATUS = os.environ.get("MOCK_CONNECT_STATUS", "")
+# Paired with CONNECT_STATUS: the server's own sentence, for a test of the
+# client's "show the server's sentence, not just the status" behavior. Empty
+# keeps the bare {"error":{"code":"forced-by-fixture"}} body as before.
+CONNECT_MESSAGE = os.environ.get("MOCK_CONNECT_MESSAGE", "")
+CONNECT_CODE = os.environ.get("MOCK_CONNECT_CODE", "forced-by-fixture")
 
 # What the server DECLARES this team uses, as distinct from CONNECT_CIPHERS
 # above, which is what it would accept. Empty means "no machine has declared
@@ -92,7 +100,7 @@ ESCROW = {"device_pubkey": "", "epochs": [], "registrations": 0, "epoch_posts": 
 #   {"account_pub","version","devices":[{device_id,recipient,state}],"change_after":n,"devices_next":[...]}
 # The first `change_after` v2 registrations are answered 409 devices_changed and the device list
 # then becomes devices_next. Recorded v2 bodies are read at GET /_test/account-posts.
-ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": "", "read": "", "covers_less": 0, "fail_reads": 0, "bundle_fail": False}
+ACCOUNT = {"set": False, "account_pub": "", "version": 1, "devices": [], "change_after": 0, "devices_next": [], "posts": [], "refuse": "", "read": "", "covers_less": 0, "fail_reads": 0, "bundle_fail": False, "bundle_corrupt": False}
 # MOCK_HEALTH_FAIL_AFTER=<n>: every curl health probe after the n-th is a 503.
 HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
 # MOCK_SYNC_HEALTH_FAIL_FIRST=<n>: the first n health checks made by the sync code
@@ -101,6 +109,24 @@ HEALTH_FAIL_AFTER = int(os.environ.get("MOCK_HEALTH_FAIL_AFTER", "0") or 0)
 # so a test can have a server drop the feature between two reads of its capabilities.
 ESCROW_LISTED_HEALTH_CALLS = int(os.environ.get("MOCK_ESCROW_LISTED_HEALTH_CALLS", "-1") or -1)
 HEALTH_CALLS = 0
+# One kind of cloud team (feature "one-team-kind"). GET /v1/teams/<id>/mode answers
+# {"mode": own|default|new, "key_form": old|account|null, "account_key": true|false}; the answer is the same
+# for an unregistered team and for another account's team ("new"). Set with
+# GET /_test/one-kind?team=<id>&mode=<m>&key_form=<f>&account_key=<true|false>&fail=<status|garbage>
+ONE_KIND = {"teams": {}, "account_key": True, "fail": ""}
+# GET /_test/health-shape?mode=string|absent|list: how the health answer carries "features" (a string where a list
+# belongs; no field at all; the normal list).
+HEALTH_SHAPE = "list"
+
+
+def shaped_health(doc):
+    if HEALTH_SHAPE == "string":
+        return {**doc, "features": ",".join(doc.get("features", []))}
+    if HEALTH_SHAPE == "absent":
+        return {k: v for k, v in doc.items() if k != "features"}
+    return doc
+
+
 SYNC_HEALTH_FAIL_FIRST = int(os.environ.get("MOCK_SYNC_HEALTH_FAIL_FIRST", "0") or 0)
 # MOCK_ESCROW_EXISTS=samekey_otherrecipient | empty: how a repeat of epoch 1 is answered.
 ESCROW_EXISTS = os.environ.get("MOCK_ESCROW_EXISTS", "")
@@ -143,6 +169,16 @@ DEVICE_UNIQUE_NAMES = os.environ.get("MOCK_DEVICE_UNIQUE_NAMES") == "1"
 DEVICE_MINTED = set()
 DEVICE_TOKEN_TEAM_ID = os.environ.get("MOCK_DEVICE_TOKEN_TEAM_ID", "")
 DEVICE_TOKEN_TEAM_NAME = os.environ.get("MOCK_DEVICE_TOKEN_TEAM_NAME", "")
+# Optional two-account fixture. Approval reads the account from this file;
+# existing devices/tokens remain valid, but cannot access another account's teams.
+APPROVAL_ORG_FILE = os.environ.get("MOCK_APPROVAL_ORG_FILE", "")
+ORG_DEVICES = {}
+TOKEN_ORGS = {}
+TOKEN_DEVICES = {}
+TOKEN_DEVICE_POSTS = {}
+TEAM_ORGS = {}
+if APPROVAL_ORG_FILE:
+    TEAM_ORGS[os.environ.get("MOCK_PULL_TEAM_ID", "018f3f7e-2222-7000-8000-000000000002")] = "org-2"
 # A status every request under a capability prefix (/t/<secret>/...) answers with:
 # the data side refusing an address, while the routes on the origin keep working.
 DATA_STATUS = os.environ.get("MOCK_DATA_STATUS", "")
@@ -329,7 +365,15 @@ REGISTERED_TEAMS = {}
 # grants are org-wide and never set this (every team this device's org owns is
 # already granted).
 PER_TEAM_GRANTS = os.environ.get("MOCK_PER_TEAM_GRANTS") == "1"
+# MOCK_KEYS_REQUIRE_GRANT=1: agmsg cloud's rule for a device with an account key. /v1/keys/bundle
+# answers 404 not_found for a team the device's approval did not NAME (its team_ids at approval);
+# every other route answers as before. An approval that names no team grants none.
+KEYS_REQUIRE_GRANT = os.environ.get("MOCK_KEYS_REQUIRE_GRANT") == "1"
 GRANTED_TEAM_IDS = set()
+# The grants of each device key set. An approval sent with the same keys keeps the device and its
+# grants (the server reuses the row); one sent with new keys is a new device with none of them.
+DEVICE_GRANTS = {}
+KEYS_REFUSAL = {"code": "not_found", "status": 0}
 # Armed by GET /_test/drop-next-connect, consumed by the next /v1/connect:
 # commit the registration, answer nothing. Armed through a route rather than an
 # env var because the registration has to SURVIVE into the retry, and a restart
@@ -454,6 +498,49 @@ REQUEST_LOG = []
 # flight at once (or 20 s), so a test can prove its clients really overlapped. The server
 # is threaded when it is set; the stores below are touched under STORE_LOCK.
 PUSH_GATE = int(os.environ.get("MOCK_PUSH_GATE", "0") or "0")
+# GET /_test/push-fail-next?count=<n>&status=<code>&code=<c>&message=<m>: the
+# next n POST /v1/messages answer with <code>/{"error":{"code":<c>,
+# "message":<m>}} instead of storing anything, then go back to the ordinary
+# behaviour -- a real server refusal (over_capacity and the like), in a test
+# of the client's actual round trip, not a fixture that hand-writes the
+# client's own refusal record. "Space frees up" is simply count running out,
+# with no server restart and no re-registration.
+PUSH_FAIL_NEXT = [0, 0, "", ""]  # count, status, code, message
+# Test only. PUSH_DROP_REPLY[0]: the next N pushes are stored and then the connection is closed with no answer
+# (the reply lost on the way). INJECT_ON_PUSH: messages of ANOTHER computer stored just before the next push is
+# stored, so they land between the client's last page and its push.
+PUSH_DROP_REPLY = [0]
+INJECT_ON_PUSH = []
+INJECT_COUNTER = [0]
+
+
+INJECTED_ROSTER = []
+
+
+def _inject_message(team_id, body, roster=False):
+    """Store one message (or, with roster, one roster record) from another computer at the next sequence."""
+    INJECT_COUNTER[0] += 1
+    payload = json.dumps({"body": body, "created_at": "2026-01-03T00:00:00.000000Z",
+                          "from_agent": "carol", "to_agent": "bob"}, separators=(",", ":"))
+    if roster:
+        record = json.loads(base64.b64decode(_roster_blob(500 + INJECT_COUNTER[0])).decode())
+        record["occurred_at"] = "2026-01-03T00:00:00.000000Z"
+        payload = json.dumps(record, separators=(",", ":"))
+    stored = {
+        "id": "550e8400-e29b-41d4-a716-%012d" % (900000 + INJECT_COUNTER[0]),
+        "server_seq": str(len(_log_for(team_id)) + 1),
+        "server_received_at": "2026-01-03T00:00:00.000000Z",
+        "envelope": {"v": 1, "cipher": "none", "key_id": None,
+                     "blob": base64.b64encode(payload.encode()).decode()},
+    }
+    PUSHED_BY_TEAM.setdefault(team_id, []).append(stored)
+    PUSHED_INDEX.setdefault(team_id, {})[stored["id"]] = stored
+    if roster:
+        INJECTED_ROSTER.append(stored["server_seq"])
+    return stored
+# GET /_test/read-state-delay?seconds=<n>: every POST /v1/read-state/sync is answered n seconds after it
+# arrives (it is counted in /_test/read-state-posts when it arrives), the way a slow server answers.
+READ_STATE_DELAY = [0.0]
 PUSH_GATE_STATE = {"in_flight": 0, "max_in_flight": 0, "reached": False}
 PUSH_GATE_EVENT = threading.Event()
 STORE_LOCK = threading.Lock()
@@ -660,6 +747,14 @@ class Handler(BaseHTTPRequestHandler):
         if token not in AUTHZ["tokens"] or AUTHZ["tokens"][token] < time.time():
             self._send_json(401, {"error": {"code": "unauthenticated", "message": "unauthenticated"}})
             return True
+        if APPROVAL_ORG_FILE:
+            team = self.headers.get("Agmsg-Team-ID", "")
+            parts = self.path.split("?", 1)[0].split("/")
+            if not team and len(parts) >= 4 and parts[1:3] == ["v1", "teams"]:
+                team = parts[3]
+            if team and TEAM_ORGS.get(team) != TOKEN_ORGS.get(token) and self.path != "/v1/connect":
+                self._send_json(404, {"error": {"code": "not_found", "message": "team not found"}})
+                return True
         return False
 
     def do_GET(self):
@@ -667,6 +762,12 @@ class Handler(BaseHTTPRequestHandler):
             REQUEST_LOG.append("GET " + self.path.split("?", 1)[0])
         if self.path == "/_test/requests":
             self._send_json(200, {"requests": REQUEST_LOG})
+            return
+        if self.path == "/_test/account-state":
+            self._send_json(200, {"devices": [
+                {"device_id": device_id, "org_id": row["org_id"]}
+                for device_id, row in ORG_DEVICES.items()
+            ], "teams": TEAM_ORGS, "token_device_posts": TOKEN_DEVICE_POSTS})
             return
         sync_shared_device()
         self._strip_capability_prefix()
@@ -676,11 +777,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._authz_gate():
             return
+        if self.path == "/v1/devices" and APPROVAL_ORG_FILE:
+            token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            org = TOKEN_ORGS.get(token)
+            if not org:
+                self._send_json(401, {"error": "unauthenticated"})
+                return
+            self._send_json(200, {"devices": [
+                {"id": device_id, "thisMachine": device_id == TOKEN_DEVICES.get(token)}
+                for device_id, row in ORG_DEVICES.items() if row["org_id"] == org
+            ]})
+            return
         # Declared for the whole method: /_test/health-team assigns it, and
         # Python requires the declaration to precede the first mention anywhere
         # in the function — including the read in the /v1/health branch below.
         global HEALTH_TEAM_ID, CONNECT_SERVER_ID, DROP_NEXT_CONNECT, FAIL_NEXT, LAST_CLIENT_VERSION
-        global DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY, DATA_STATUS_TOKENS
+        global HEALTH_SHAPE, SYNC_HEALTH_FAIL_FIRST, DEVICE_PENDING, FEATURES, CONNECT_STATUS, DEVICE_ACTIVATE_STATUS, DATA_STATUS, DATA_BODY, DATA_STATUS_TOKENS
         bearer = self.headers.get("Authorization", "")
         if DATA_STATUS and (self.via_capability or bearer.startswith("Bearer ")) and (
                 DATA_STATUS_TOKENS is None or bearer[len("Bearer "):] in DATA_STATUS_TOKENS):
@@ -694,6 +806,29 @@ class Handler(BaseHTTPRequestHandler):
         # Read before write, and only for a route under test: the inspection
         # route itself is a request too, and capturing unconditionally would
         # have it overwrite the very value it was asked to report.
+        if self.path.startswith("/_test/one-kind"):
+            q = dict(kv.split("=", 1) for kv in self.path.partition("?")[2].split("&") if "=" in kv)
+            if "account_key" in q:
+                ONE_KIND["account_key"] = q["account_key"] == "true"
+            if "fail" in q:
+                ONE_KIND["fail"] = q["fail"]
+            if "approval_makes_key" in q:
+                ONE_KIND["approval_makes_key"] = q["approval_makes_key"] == "1"
+            if "team" in q:
+                ONE_KIND["teams"][q["team"]] = {"mode": q.get("mode", "new"), "key_form": q.get("key_form") or None}
+            self._send_json(200, ONE_KIND)
+            return
+        if self.path.startswith("/v1/teams/") and self.path.endswith("/mode"):
+            team = self.path[len("/v1/teams/"):-len("/mode")]
+            if ONE_KIND["fail"] == "garbage":
+                self._send_json(200, {"mode": "something-new"})
+                return
+            if ONE_KIND["fail"]:
+                self._send_json(int(ONE_KIND["fail"]), {"error": {"code": "forbidden"}})
+                return
+            t = ONE_KIND["teams"].get(team, {"mode": "new", "key_form": None})
+            self._send_json(200, {"mode": t["mode"], "key_form": t["key_form"], "account_key": ONE_KIND["account_key"]})
+            return
         if self.path == "/_test/last-client-version":
             self._send_json(200, {"value": LAST_CLIENT_VERSION})
             return
@@ -713,7 +848,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/v1/account/key":
             if not ACCOUNT["set"]:
-                self._send_json(404, {"error": "no_account_key"})
+                # What the real server sends: the team it was asked about, no server_instance_id.
+                self._send_json(404, {"protocol_version": 1, "team_id": self.headers.get("Agmsg-Team-ID", ""),
+                                      "e2ee_team": False,
+                                      "error": {"code": "no_account_key", "message": "this account has no key yet"}})
                 return
             self._send_json(200, {"org_id": "org-1", "account_key_version": ACCOUNT["version"],
                                   "account_pub": ACCOUNT["account_pub"], "fingerprint": "0" * 16, "signed_by_previous": None})
@@ -727,6 +865,10 @@ class Handler(BaseHTTPRequestHandler):
             # engine asks for health too, on its own account.
             if self.headers.get("User-Agent", "").startswith("curl"):
                 ESCROW["curl_health_gets"] = ESCROW.get("curl_health_gets", 0) + 1
+                if os.environ.get("MOCK_HEALTH_CURL_STATUS"):
+                    # every shell probe answers this status (an unreadable feature list)
+                    self._send_json(int(os.environ["MOCK_HEALTH_CURL_STATUS"]), {"error": "unavailable"})
+                    return
                 if HEALTH_FAIL_AFTER and ESCROW["curl_health_gets"] > HEALTH_FAIL_AFTER:
                     self._send_json(503, {"error": "unavailable"})
                     return
@@ -748,7 +890,7 @@ class Handler(BaseHTTPRequestHandler):
             if 0 <= ESCROW_LISTED_HEALTH_CALLS < HEALTH_CALLS:
                 listed = [f for f in FEATURES if f != "key-escrow"]
             if "device-approval" in FEATURES and not self.headers.get("Authorization"):
-                self._send_json(200, {"status": "ok", "features": listed})
+                self._send_json(200, shaped_health({"status": "ok", "features": listed}))
                 return
             health = {
                 "status": "ok",
@@ -762,7 +904,7 @@ class Handler(BaseHTTPRequestHandler):
                 del health["team_id"]
             if listed:
                 health["features"] = listed
-            self._send_json(200, health)
+            self._send_json(200, shaped_health(health))
             return
         if self.path == "/_test/device-state":
             self._send_json(200, DEVICE_STATE | {"members_team_mode_seen": MEMBERS_TEAM_MODE_SEEN})
@@ -775,12 +917,30 @@ class Handler(BaseHTTPRequestHandler):
                 "epoch_count": len(ESCROW["epochs"]),
                 "first_epoch": ESCROW["epochs"][0] if ESCROW["epochs"] else None})
             return
+        if self.path == "/_test/newer-key-then-denied":
+            KEYS_REFUSAL["newer_then_denied_gets"] = 0
+            self._send_json(200, {"ok": True})
+            return
+        if self.path == "/v1/keys/bundle" and "newer_then_denied_gets" in KEYS_REFUSAL:
+            KEYS_REFUSAL["newer_then_denied_gets"] += 1
+            if KEYS_REFUSAL["newer_then_denied_gets"] == 1:
+                self._send_json(200, {"epochs": [1, 2], "snapshot_sha256": "a" * 64})
+            else:
+                self._send_json(404, {"error": {"code": "not_found"}})
+            return
+        if self.path == "/v1/keys/bundle" and KEYS_REFUSAL["status"]:
+            self._send_json(KEYS_REFUSAL["status"], {"error": {"code": "temporary_failure"}})
+            return
         if self.path == "/v1/keys/bundle" and ACCOUNT["bundle_fail"]:
             # the two epoch-count reads of a sync pass; the own-bundle fetch after them fails
             ACCOUNT["bundle_gets"] = ACCOUNT.get("bundle_gets", 0) + 1
-            if ACCOUNT["bundle_gets"] > 2:
+            if ACCOUNT["bundle_gets"] > ACCOUNT.get("bundle_fail_after", 2):
                 self._send_json(500, {"error": {"code": "internal_error"}})
                 return
+        if self.path == "/v1/keys/bundle" and KEYS_REQUIRE_GRANT and self.headers.get("Agmsg-Team-ID", "") not in GRANTED_TEAM_IDS:
+            ESCROW["bundle_refused"] = ESCROW.get("bundle_refused", 0) + 1
+            self._send_json(404, {"error": {"code": KEYS_REFUSAL["code"]}})
+            return
         if self.path == "/v1/keys/bundle":
             ESCROW["bundle_gets"] += 1
             if not ESCROW["device_pubkey"]:
@@ -790,6 +950,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(409, {"error": {"code": "no_team_key", "message": "this team has no escrowed key"}})
                 return
             ordered = sorted(ESCROW["epochs"], key=lambda e: e["epoch"])
+            # Account-key registrations keep only the caller's sealed copies.
+            # Serve the already sealed copy for this device; the server never
+            # reconstructs or needs a readable team identity on this path.
+            if "device_copies" in ordered[-1]:
+                latest = ordered[-1]
+                own = next((copy for copy in latest["device_copies"]
+                            if copy["recipient"] == ESCROW["device_pubkey"]), None)
+                if own is None:
+                    self._send_json(404, {"error": {"code": "not_found"}})
+                    return
+                self._send_json(200, {"format": "agmsg_age_v1_handoff",
+                                      "epochs": [e["epoch"] for e in ordered],
+                                      "snapshot_sha256": snapshot_digest(latest["snapshot"]),
+                                      "bundle": own["sealed_b64"] if not ACCOUNT["bundle_corrupt"] else "bm90IGFuIGFnZSBkb2N1bWVudA=="})
+                return
             identities = [{"key_id": e["key_id"], "identity": e["identity"]} for e in ordered]
             if ESCROW_TAMPER == "identity" and identities:
                 identities[0]["identity"] = "AGE-SECRET-KEY-1" + "Q" * 58
@@ -805,6 +980,8 @@ class Handler(BaseHTTPRequestHandler):
             digest = snapshot_digest(ordered[-1]["snapshot"])
             if ESCROW_BUNDLE_DIGEST == "wrong":
                 digest = "0" * 64
+            if ACCOUNT["bundle_corrupt"]:
+                sealed = b"not an age document"
             self._send_json(200, {"format": "agmsg_age_v1_handoff", "epochs": [e["epoch"] for e in ordered],
                                   "snapshot_sha256": digest, "bundle": base64.b64encode(sealed).decode()})
             return
@@ -854,6 +1031,16 @@ class Handler(BaseHTTPRequestHandler):
             RESPONSE_DELAY = float(self.path.partition("?value=")[2] or 0)
             self._send_json(200, {"delay": RESPONSE_DELAY})
             return
+        if self.path.startswith("/_test/health-shape"):
+            HEALTH_SHAPE = self.path.partition("mode=")[2] or "list"
+            self._send_json(200, {"ok": True})
+            return
+        if self.path.startswith("/_test/sync-health-fail"):
+            # The next n health answers to the sync engine fail (503); the shell's own probes are not touched.
+            n = int(self.path.partition("count=")[2] or 1)
+            SYNC_HEALTH_FAIL_FIRST = ESCROW.get("sync_health_gets", 0) + n
+            self._send_json(200, {"ok": True})
+            return
         if self.path.startswith("/_test/features"):
             FEATURES = [f for f in self.path.partition("?value=")[2].split(",") if f]
             self._send_json(200, {"features": FEATURES})
@@ -861,6 +1048,40 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/_test/token-fail-next"):
             TOKEN_FAIL_NEXT[0] = int(self.path.partition("?count=")[2] or "0")
             self._send_json(200, {"count": TOKEN_FAIL_NEXT[0]})
+            return
+        if self.path.startswith("/_test/read-state-delay"):
+            READ_STATE_DELAY[0] = float((urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("seconds") or ["0"])[0])
+            self._send_json(200, {"seconds": READ_STATE_DELAY[0]})
+            return
+        if self.path == "/_test/injected-roster":
+            self._send_json(200, {"seqs": INJECTED_ROSTER, "injected": INJECT_COUNTER[0]})
+            return
+        if self.path.startswith("/_test/push-drop-reply"):
+            PUSH_DROP_REPLY[0] = int((urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("count") or ["0"])[0])
+            self._send_json(200, {"count": PUSH_DROP_REPLY[0]})
+            return
+        if self.path.startswith("/_test/inject-on-next-push"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            INJECT_ON_PUSH.extend((query.get("body") or ["other"])[0] + " " + str(i)
+                                  for i in range(int((query.get("count") or ["1"])[0])))
+            self._send_json(200, {"waiting": len(INJECT_ON_PUSH)})
+            return
+        if self.path.startswith("/_test/inject"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            team_id = list(REGISTERED_TEAMS)[-1]
+            with STORE_LOCK:
+                roster_at = int((query.get("roster_at") or ["-1"])[0])
+                for i in range(int((query.get("count") or ["1"])[0])):
+                    _inject_message(team_id, "%s %d" % ((query.get("body") or ["other"])[0], i), roster=(i == roster_at))
+            self._send_json(200, {"seq": len(_log_for(team_id))})
+            return
+        if self.path.startswith("/_test/push-fail-next"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            PUSH_FAIL_NEXT[0] = int((query.get("count") or ["0"])[0])
+            PUSH_FAIL_NEXT[1] = int((query.get("status") or ["413"])[0])
+            PUSH_FAIL_NEXT[2] = (query.get("code") or [""])[0]
+            PUSH_FAIL_NEXT[3] = (query.get("message") or [""])[0]
+            self._send_json(200, {"count": PUSH_FAIL_NEXT[0]})
             return
         if self.path.startswith("/_test/roster-snapshot-fail-next"):
             ROSTER_SNAPSHOT_GET_FAIL_NEXT[0] = int(self.path.partition("?count=")[2] or "0")
@@ -885,6 +1106,35 @@ class Handler(BaseHTTPRequestHandler):
             sync_shared_device()
             DATA_STATUS_TOKENS = set(AUTHZ["tokens"]) if tokens == "current" and value else None
             self._send_json(200, {"status": DATA_STATUS})
+            return
+        if self.path.startswith("/_test/grant?"):
+            GRANTED_TEAM_IDS.update([t for t in self.path.partition("ids=")[2].split(",") if t])
+            DEVICE_GRANTS.setdefault(AUTHZ.get("grants_sign_key", ""), set()).update(GRANTED_TEAM_IDS)
+            sync_shared_device()
+            self._send_json(200, {"granted": sorted(GRANTED_TEAM_IDS)})
+            return
+        if self.path.startswith("/_test/key-bundle-status?"):
+            value = self.path.partition("value=")[2]
+            if value not in ("0", "500", "503"):
+                self._send_json(400, {"error": "invalid fixture status"})
+                return
+            KEYS_REFUSAL["status"] = int(value)
+            self._send_json(200, {"status": KEYS_REFUSAL["status"]})
+            return
+        if self.path.startswith("/_test/refusal-code?"):
+            KEYS_REFUSAL["code"] = self.path.partition("value=")[2]
+            self._send_json(200, {"code": KEYS_REFUSAL["code"]})
+            return
+        if self.path == "/_test/granted":
+            self._send_json(200, {"granted": sorted(GRANTED_TEAM_IDS)})
+            return
+        if self.path == "/_test/clear-grants":
+            # The device keeps its approval; the teams that approval named are forgotten, as for a
+            # computer approved earlier for other teams only.
+            GRANTED_TEAM_IDS.clear()
+            DEVICE_GRANTS.clear()
+            sync_shared_device()
+            self._send_json(200, {"granted": 0})
             return
         if self.path.startswith("/_test/activate-status"):
             DEVICE_ACTIVATE_STATUS = self.path.partition("?value=")[2]
@@ -1241,6 +1491,10 @@ class Handler(BaseHTTPRequestHandler):
         LAST_CLIENT_VERSION = self.headers.get("Agmsg-Client-Version")
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
+        if self.path == "/_test/account-bundle-corrupt":
+            ACCOUNT["bundle_corrupt"] = True
+            self._send_json(200, {"ok": True})
+            return
         if self.path == "/_test/account-bundle-fail":
             ACCOUNT["bundle_fail"] = True
             self._send_json(200, {"ok": True})
@@ -1250,7 +1504,7 @@ class Handler(BaseHTTPRequestHandler):
             ACCOUNT.update({"set": True, "account_pub": cfg["account_pub"], "version": cfg.get("version", 1),
                             "devices": cfg["devices"], "change_after": cfg.get("change_after", 0),
                             "devices_next": cfg.get("devices_next", []), "posts": [], "refuse": cfg.get("refuse", ""),
-                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0), "bundle_fail": bool(cfg.get("bundle_fail"))})
+                            "read": cfg.get("read", ""), "covers_less": cfg.get("covers_less", 0), "fail_reads": cfg.get("fail_reads", 0), "bundle_fail": bool(cfg.get("bundle_fail")), "bundle_fail_after": cfg.get("bundle_fail_after", 2)})
             self._send_json(200, {"ok": True})
             return
         if self.path == "/v1/device/code":
@@ -1271,7 +1525,10 @@ class Handler(BaseHTTPRequestHandler):
         # prefix and would miss a check placed inside a `self.path == "/v1/..."`
         # branch. Only a test that needs the client's non-200 branch sets this.
         if CONNECT_STATUS and self.path.endswith("/v1/connect"):
-            self._send_json(int(CONNECT_STATUS), {"error": {"code": "forced-by-fixture"}})
+            error = {"code": CONNECT_CODE}
+            if CONNECT_MESSAGE:
+                error["message"] = CONNECT_MESSAGE
+            self._send_json(int(CONNECT_STATUS), {"error": error})
             return
 
         if self.path == "/v1/device/code":
@@ -1282,6 +1539,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "bad_request"})
                 return
             body = DEVICE_STATE["last_code_body"]
+            # An approval that names a team with its own key makes the account's key when it has none
+            # (only when the test asks for it with approval_makes_key=1).
+            if body.get("own_key_team_ids") is not None and ONE_KIND.get("approval_makes_key") and not ONE_KIND["account_key"]:
+                ONE_KIND["account_key"] = True
             # An older server refuses a field it does not know.
             if "env_markers" in body and "env-markers" not in FEATURES:
                 self._send_json(400, {"error": "bad_request"})
@@ -1369,6 +1630,14 @@ class Handler(BaseHTTPRequestHandler):
                 DEVICE_MINTED.add(name)
             last = DEVICE_STATE.get("last_code_body") or {}
             grant_add = "device_id" in last
+            if APPROVAL_ORG_FILE:
+                with open(APPROVAL_ORG_FILE, encoding="utf-8") as org_file:
+                    org = org_file.read().strip()
+                requested = last.get("team_ids") or []
+                if any(team in TEAM_ORGS and TEAM_ORGS[team] != org for team in requested) or (
+                        grant_add and ORG_DEVICES.get(last["device_id"], {}).get("org_id") != org):
+                    self._send_json(400, {"error": "access_denied"})
+                    return
             AUTHZ["approved"] = True
             if not grant_add and os.environ.get("MOCK_DEVICE_ID_PER_APPROVAL"):
                 AUTHZ["approvals"] = AUTHZ.get("approvals", 0) + 1
@@ -1378,10 +1647,19 @@ class Handler(BaseHTTPRequestHandler):
                 ESCROW["registrations"] += 1
                 # The home team(s) sent with this approval are granted by the approval itself,
                 # same as any real device's team_grants at creation.
+                _sk = last.get("device_sign_key") or ""
+                _kept = DEVICE_GRANTS.get(_sk, set())
+                GRANTED_TEAM_IDS.clear()
+                GRANTED_TEAM_IDS.update(_kept)
                 GRANTED_TEAM_IDS.update(last.get("team_ids") or [])
+                DEVICE_GRANTS[_sk] = set(GRANTED_TEAM_IDS)
+                AUTHZ["grants_sign_key"] = _sk
             nonce = "mocknonce" + secrets.token_hex(16)
             AUTHZ["nonces"][nonce] = time.time() + 60
             answer = {"device_id": AUTHZ["device_id"], "nonce": nonce}
+            if APPROVAL_ORG_FILE:
+                ORG_DEVICES[AUTHZ["device_id"]] = {"org_id": org, "sign_key": AUTHZ["sign_key"]}
+                answer["org_id"] = org
             if os.environ.get("MOCK_DEVICE_TEAM_IDS"):
                 # What the reference server names: the team the owner chose.
                 answer["team_ids"] = [t for t in os.environ["MOCK_DEVICE_TEAM_IDS"].split(",") if t]
@@ -1426,6 +1704,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "bad_request"})
                 return
             AUTHZ["last_token_body"] = {k: v for k, v in body.items() if k != "sig"}
+            if APPROVAL_ORG_FILE:
+                device_id = body.get("device_id", "")
+                TOKEN_DEVICE_POSTS[device_id] = TOKEN_DEVICE_POSTS.get(device_id, 0) + 1
             host = self.headers.get("Host", "127.0.0.1")
             audience = "http://" + host.lower()
             nonce = body.get("nonce", "")
@@ -1434,10 +1715,11 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("device_id") in REVOKED_DEVICES:
                 self._send_json(401, {"error": "device_revoked"})
                 return
+            org_device = ORG_DEVICES.get(body.get("device_id")) if APPROVAL_ORG_FILE else None
             if (not AUTHZ["approved"]
-                    or (body.get("device_id") != AUTHZ["device_id"] and body.get("device_id") not in RESUME_FABRICATED_DEVICE_IDS)
+                    or (not org_device and body.get("device_id") != AUTHZ["device_id"] and body.get("device_id") not in RESUME_FABRICATED_DEVICE_IDS)
                     or expiry < time.time()
-                    or not ed25519_verify(AUTHZ["sign_key"], message, body.get("sig", ""))):
+                    or not ed25519_verify(org_device["sign_key"] if org_device else AUTHZ["sign_key"], message, body.get("sig", ""))):
                 AUTHZ["bad_signatures"] += 1
                 self._send_json(401, {"error": "unauthenticated"})
                 return
@@ -1449,6 +1731,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             token = "mocktok" + secrets.token_hex(20)
             AUTHZ["tokens"][token] = time.time() + 900
+            if org_device:
+                TOKEN_ORGS[token] = org_device["org_id"]
+                TOKEN_DEVICES[token] = body.get("device_id")
             AUTHZ["issued"] += 1
             self._send_json(200, {"access_token": token, "expires_in": 900,
                                   "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 900))})
@@ -1533,6 +1818,13 @@ class Handler(BaseHTTPRequestHandler):
             # Defaults to this server's own address: a resume answer always names a data
             # origin, same-origin or not, same as the real server would (section 6).
             data_origin = os.environ.get("MOCK_RESUME_DATA_ORIGIN", "") or audience
+            if APPROVAL_ORG_FILE:
+                self._send_json(200, {"devices": [
+                    {"device_id": device_id, "org_id": row["org_id"], "data_origin": data_origin}
+                    for device_id, row in ORG_DEVICES.items() if row["sign_key"] == sign_key
+                    and device_id not in os.environ.get("MOCK_UNPROVEN_DEVICE_IDS", "").split(",")
+                ]})
+                return
             device = {"device_id": AUTHZ["device_id"], "org_id": os.environ.get("MOCK_RESUME_ORG_ID", "org-1"),
                       "data_origin": data_origin}
             self._send_json(200, {"devices": [device]})
@@ -1548,6 +1840,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "bad_request"}})
                 return
             ESCROW["last_epoch_body_keys"] = sorted(body)
+            # A body that carries a readable private key (v1): counted, so a test can say none arrived.
+            if body.get("v") != 2 and "identity" in body:
+                ESCROW["readable_posts"] = ESCROW.get("readable_posts", 0) + 1
             if body.get("v") == 2:
                 if "identity" in body or ACCOUNT["refuse"] == "update_agmsg":
                     self._send_json(409 if ACCOUNT["refuse"] == "update_agmsg" else 400,
@@ -1573,7 +1868,14 @@ class Handler(BaseHTTPRequestHandler):
                 if AUTHZ["approved"] and not ed25519_verify(AUTHZ["sign_key"], signed, body.get("sig", "")):
                     self._send_json(403, {"error": {"code": "signature_invalid"}})
                     return
-                ESCROW["epochs"].append({"epoch": body["epoch"], "key_id": body["key_id"], "recipient": body["recipient"]})
+                for existing in ESCROW["epochs"]:
+                    if existing["epoch"] == body["epoch"]:
+                        self._send_json(200, {"status": "exists", "epoch": existing["epoch"],
+                                              "key_id": existing["key_id"], "recipient": existing["recipient"]})
+                        return
+                ESCROW["epochs"].append({"epoch": body["epoch"], "key_id": body["key_id"],
+                                          "recipient": body["recipient"], "snapshot": json.loads(snap),
+                                          "device_copies": body["device_copies"]})
                 self._send_json(201, {"status": "registered", "epoch": body["epoch"]})
                 return
             # Strict body, as the contract pins it: the snapshot is base64 text of the
@@ -1617,6 +1919,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(201, {"status": "registered", "epoch": body["epoch"]})
             return
         if self.path == "/v1/messages":
+            if PUSH_FAIL_NEXT[0] > 0:
+                PUSH_FAIL_NEXT[0] -= 1
+                status, code, message = PUSH_FAIL_NEXT[1], PUSH_FAIL_NEXT[2], PUSH_FAIL_NEXT[3]
+                error = {"code": code} if code else "forced-by-fixture"
+                if isinstance(error, dict) and message:
+                    error["message"] = message
+                self._send_json(status, {"error": error})
+                return
             try:
                 messages = json.loads(raw).get("messages", [])
             except Exception:
@@ -1634,6 +1944,8 @@ class Handler(BaseHTTPRequestHandler):
                 with STORE_LOCK:
                     PUSH_GATE_STATE["in_flight"] -= 1
             STORE_LOCK.acquire()
+            while INJECT_ON_PUSH:
+                _inject_message(team_id, INJECT_ON_PUSH.pop(0))
             own = PUSHED_BY_TEAM.setdefault(team_id, [])
             index = PUSHED_INDEX.setdefault(team_id, {})
             acks = []
@@ -1662,6 +1974,14 @@ class Handler(BaseHTTPRequestHandler):
                     "disposition": "stored",
                 })
             STORE_LOCK.release()
+            if PUSH_DROP_REPLY[0] > 0:
+                PUSH_DROP_REPLY[0] -= 1
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
             # The binding fields the client checks on EVERY response
             # (validateBinding in remote-sync.mjs): without them a push cycle
             # ends in "server/team binding mismatch" after the server has
@@ -1688,6 +2008,21 @@ class Handler(BaseHTTPRequestHandler):
                 READ_STATE_POSTS.append(json.loads(raw))
             except Exception:
                 READ_STATE_POSTS.append(None)
+            if READ_STATE_DELAY[0]:
+                # Late, but not deaf: this server handles one request at a time, so a client that gave up
+                # (closed its connection) frees it at once instead of keeping every later request waiting.
+                _until = time.time() + READ_STATE_DELAY[0]
+                self.connection.setblocking(False)
+                while time.time() < _until:
+                    try:
+                        if self.connection.recv(1, socket.MSG_PEEK) == b"":
+                            break
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+                self.connection.setblocking(True)
             try:
                 _posted_team = self.headers.get("Agmsg-Team-ID", "") or PULL_TEAM_ID
                 for _update in (json.loads(raw).get("updates") or []):
@@ -1727,6 +2062,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": {"code": "invalid-request"}})
                 return
             team_id = data.get("team_id", "")
+            if APPROVAL_ORG_FILE:
+                token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                org = TOKEN_ORGS.get(token)
+                if not org or (team_id in TEAM_ORGS and TEAM_ORGS[team_id] != org):
+                    self._send_json(404, {"error": {"code": "not_found", "message": "team not found"}})
+                    return
+                TEAM_ORGS[team_id] = org
             # What a device scoped to a widened grant list must send: the header naming the team.
             # Agmsg-Team-Mode rides with it here, not read elsewhere in this file: the claim is
             # whichever request first names the team, and for a brand-new team that is this one.

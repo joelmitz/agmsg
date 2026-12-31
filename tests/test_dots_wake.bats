@@ -8,6 +8,8 @@ load test_helper
 
 setup() {
   setup_test_env
+  DOTS_TAR_GATE=""
+  DOTS_LOCK_TEST_PID=""
   export AGMSG_PLUGIN_DIRS=""
   LIB="$BATS_TEST_TMPDIR/library"
   mkdir -p "$LIB"
@@ -19,7 +21,13 @@ setup() {
   mkdir -p "$TMPDIR"
 }
 
-teardown() { teardown_test_env; }
+teardown() {
+  if [ -n "${DOTS_TAR_GATE:-}" ]; then
+    : > "$DOTS_TAR_GATE.go"
+    [ -z "${DOTS_LOCK_TEST_PID:-}" ] || wait "$DOTS_LOCK_TEST_PID" 2>/dev/null || true
+  fi
+  teardown_test_env
+}
 
 wake() { env SKILL_DIR="${SK:-$A}" bash "${SK:-$A}/scripts/dots-wake.sh" "$@"; }
 
@@ -352,12 +360,11 @@ _host_of() {
   printf 'm\n' > "$A/run/device-machine-name"
   mkdir -p "$A/run/dots-wake.lock"
   printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
-  local i p pids=()
-  for i in 1 2 3 4 5 6; do
-    env SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh" </dev/null > "$BATS_TEST_TMPDIR/out.$i" 2>&1 3>&- &
-    pids+=($!)
-  done
-  for p in "${pids[@]}"; do wait "$p"; done
+  # Wait for these six by pid: under a per-test timeout bats keeps its own background watcher, and a
+  # bare wait would wait for that too, until the timeout fires.
+  local i pids=()
+  for i in 1 2 3 4 5 6; do ( env SKILL_DIR="$A" bash "$A/scripts/dots-wake.sh" > "$BATS_TEST_TMPDIR/out.$i" 2>&1 ) & pids+=($!); done
+  for i in "${pids[@]}"; do wait "$i" || true; done
   local ids; ids="$(cat "$BATS_TEST_TMPDIR"/out.* | sed -n 's/.*--uploaded \([0-9a-f]*\)$/\1/p' | sort -u | wc -l | tr -d ' ')"
   [ "$ids" -eq 1 ]
   [ ! -e "$A/run/dots-wake.lock" ]
@@ -1003,4 +1010,70 @@ _listed() { local g; for g in "$@"; do printf 'agmsg-state-%s-g%s-%08x.tgz\n' "$
   refute grep -q deadbeef <<<"$line"
   grep -q 'agmsg-state-.*-g3-deadbeef.tgz' "$A/run/dots/resend_todo"
   grep -q 'parallel change' <<<"$output"
+}
+
+# mkdir(1) can report success for an existing directory when two callers race (uutils coreutils, the
+# default on newer Ubuntu). A stand-in that always reports success models that on any host; a slow tar
+# holds the first snapshot inside the lock until the test releases it.
+_lying_mkdir_and_slow_tar() {
+  LYING="$BATS_TEST_TMPDIR/lying-bin"
+  mkdir -p "$LYING"
+  local real_mkdir real_tar
+  real_mkdir="$(command -v mkdir)"; real_tar="$(command -v tar)"
+  printf '#!/bin/bash\nexec %q -p "$@"\n' "$real_mkdir" > "$LYING/mkdir"
+  {
+    printf '#!/bin/bash\n'
+    cat <<'EOF'
+if [ -n "${DOTS_TAR_GATE:-}" ] && [ ! -e "$DOTS_TAR_GATE.reached" ]; then
+  : > "$DOTS_TAR_GATE.reached"
+  while [ ! -e "$DOTS_TAR_GATE.go" ]; do sleep 0.01; done
+fi
+EOF
+    printf 'exec %q "$@"\n' "$real_tar"
+  } > "$LYING/tar"
+  chmod +x "$LYING/mkdir" "$LYING/tar"
+}
+
+@test "the lock: a mkdir that reports success for an existing directory does not let a second check in" {
+  # A fresh wake only prints the locator and returns before tar. Complete first
+  # start, then change state so this wake must snapshot while holding the lock.
+  _first_start
+  printf 'changed\n' > "$A/run/device-machine-name"
+  export DOTS_TAR_GATE="$BATS_TEST_TMPDIR/snapshot"
+  _lying_mkdir_and_slow_tar
+  PATH="$LYING:$PATH" wake > "$BATS_TEST_TMPDIR/first.out" 2>&1 &
+  DOTS_LOCK_TEST_PID=$!
+  local i
+  for i in $(seq 1 200); do [ -e "$DOTS_TAR_GATE.reached" ] && break; sleep 0.05; done
+  [ -e "$DOTS_TAR_GATE.reached" ]
+  [ -e "$A/run/dots-wake.lock/owner" ]
+  PATH="$LYING:$PATH" run wake
+  : > "$DOTS_TAR_GATE.go"
+  grep -q 'another check is running' <<<"$output"
+  wait "$DOTS_LOCK_TEST_PID"
+  grep -q '^backup: upload ' "$BATS_TEST_TMPDIR/first.out"
+  [ ! -e "$A/run/dots-wake.lock" ]
+}
+
+@test "the lock: the take-over directory is held through the same marker, so a second stale-lock taker waits" {
+  _lying_mkdir_and_slow_tar
+  mkdir -p "$A/run/dots-wake.lock" "$A/run/dots-wake.lock.takeover"
+  printf '%s 999999 1234 %s\n' "$(_host_of)" "$(date +%s)" > "$A/run/dots-wake.lock/owner"
+  : > "$A/run/dots-wake.lock/.owner"
+  : > "$A/run/dots-wake.lock.takeover/.owner"   # another taker is inside the take-over
+  PATH="$LYING:$PATH" run wake
+  grep -q 'another check is running' <<<"$output"
+  [ -f "$A/run/dots-wake.lock/owner" ]
+}
+
+@test "the lock: a holder that died after the marker and before its token leaves a lock taken over once a minute old" {
+  _first_start
+  mkdir -p "$A/run/dots-wake.lock"
+  : > "$A/run/dots-wake.lock/.owner"
+  run wake
+  grep -q 'another check is running' <<<"$output"
+  touch -t 200001010000 "$A/run/dots-wake.lock"
+  run wake
+  [ "$output" = ready ]
+  [ ! -e "$A/run/dots-wake.lock" ]
 }
