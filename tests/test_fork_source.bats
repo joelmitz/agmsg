@@ -525,6 +525,21 @@ _js_update() { node --input-type=module -e "const m = await import('file://$1/sc
   [ "$status" -eq 0 ]; _at_commit "$COMMIT_S"
 }
 
+@test "fork source: going back to an older commit with install.sh --update keeps Duet's setup script and warns that an older agmsg may not read the backup" {
+  export CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef
+  _checkout "$COMMIT_A" "$T/a"; _checkout "$COMMIT_B" "$T/b"
+  run bash "$T/b/install.sh" --terminal claude-code-remote
+  [ "$status" -eq 0 ]
+  run bash "$T/a/install.sh" --update --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fxq "commit=$COMMIT_A" "$SK/SOURCE"
+  grep -Fq "( c=$COMMIT_B; " "$AGMSG_DUET_SETUP_PATH"
+  local line; line="$(grep -F "still installs agmsg $FORK_REPO@$COMMIT_B, not commit $COMMIT_A that runs here" <<<"$output")"
+  grep -Fq "this commit is older than the one in the script, or could not be confirmed to be a later one" <<<"$line"
+  # 控えの注意は、スクリプトをどける案内より前に出る。
+  grep -Eq "An older agmsg may be unable to read a backup that a newer one wrote, so check that before you replace the script\. If .* move $AGMSG_DUET_SETUP_PATH aside" <<<"$line"
+}
+
 @test "fork source: outside a finished update, Duet's setup script moves only to a confirmed descendant; a separate branch, a shallow clone or a failed fetch keeps it and says so" {
   local s="$AGMSG_DUET_SETUP_PATH" why
   # P から S（2 件先）と R（1 件先）に分かれている。どちらも相手の子孫ではない。

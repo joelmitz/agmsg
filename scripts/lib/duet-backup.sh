@@ -120,7 +120,7 @@ agmsg_duet_setup_kept_note() {   # <skill_dir>
   path="$(agmsg_duet_setup_path)"
   now="$(agmsg_duet_setup_version "$path")"
   [ -n "$now" ] && [ "$now" != "${AGMSG_SRC_REPO:-}@${AGMSG_SRC_COMMIT:-}" ] || return 0
-  printf ', not commit %s that runs here: it was kept because this commit could not be confirmed to be a later one on the same line of history. A rebuild brings back the one in the script. If this commit is the one to keep, move %s aside and run  bash %s/scripts/host-setup.sh <team> <member>' "${AGMSG_SRC_COMMIT:-}" "$path" "${1%/}"
+  printf ', not commit %s that runs here: it was kept because this commit is older than the one in the script, or could not be confirmed to be a later one. A rebuild brings back the one in the script. An older agmsg may be unable to read a backup that a newer one wrote, so check that before you replace the script. If this commit is the one to keep, move %s aside and run  bash %s/scripts/host-setup.sh <team> <member>' "${AGMSG_SRC_COMMIT:-}" "$path" "${1%/}"
 }
 
 # Writes the setup script for <version> (and this install's name and locator).
