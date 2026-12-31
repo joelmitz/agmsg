@@ -240,13 +240,15 @@ _key_promote_confirmed_locked() {
   case "$cur_revision" in ''|null|*[!0-9]*) return 0 ;; esac
   [ "$confirmed_rev" -gt "$cur_revision" ] 2>/dev/null || return 0
   escaped=$(LC_ALL=C sed "s/'/''/g" "$cfg")
+  # json() を外さない。SQLite 3.45（Ubuntu 24.04）では、副問い合わせの value が
+  # オブジェクトではなく文字列として入り、次から「現在の鍵なし」になる。
   updated=$(agmsg_sqlite_mem \
     "SELECT json_set('$escaped', '\$.remote_key.current',
-       (SELECT value FROM json_each(json_extract('$escaped', '\$.remote_key.epochs'))
+       json((SELECT value FROM json_each(json_extract('$escaped', '\$.remote_key.epochs'))
          WHERE json_extract(value, '\$.epoch_revision') = $confirmed_rev
            AND json_extract(value, '\$.key_id')        = '$(_agmsg_sqlesc "$confirmed_key")'
            AND json_extract(value, '\$.recipient')     = '$(_agmsg_sqlesc "$confirmed_rcpt")'
-         LIMIT 1));")
+         LIMIT 1)));")
   # No local entry for the confirmed winner: leave the ledger alone rather than
   # write a null over a live current.
   case "$updated" in ''|*'"current":null'*) return 0 ;; esac
