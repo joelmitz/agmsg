@@ -240,8 +240,8 @@ _key_promote_confirmed_locked() {
   case "$cur_revision" in ''|null|*[!0-9]*) return 0 ;; esac
   [ "$confirmed_rev" -gt "$cur_revision" ] 2>/dev/null || return 0
   escaped=$(LC_ALL=C sed "s/'/''/g" "$cfg")
-  # json() を外さない。SQLite 3.45（Ubuntu 24.04）では、副問い合わせの value が
-  # オブジェクトではなく文字列として入り、次から「現在の鍵なし」になる。
+  # Keep json() so SQLite 3.45 stores the promoted epoch as a JSON object
+  # instead of a stringified copy that makes later reads see no current key.
   updated=$(agmsg_sqlite_mem \
     "SELECT json_set('$escaped', '\$.remote_key.current',
        json((SELECT value FROM json_each(json_extract('$escaped', '\$.remote_key.epochs'))

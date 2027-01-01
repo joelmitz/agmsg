@@ -3997,6 +3997,29 @@ _backup_fns() {
   [ ! -e "$t/trash/b.sh" ]
 }
 
+# Root without the right to change owners (a container such as Muse's): an extract that
+# keeps the archive's owners fails for every file. This tar stands in for that: an extract
+# without o (take the runner's own owner) prints the error and fails, as the real one does.
+@test "agmsg_stage_overwrite_backups: extracts without restoring owners, so root without chown backs up quietly" {
+  local fns t="$BATS_TEST_TMPDIR/trees" bin="$BATS_TEST_TMPDIR/owner-bin" real
+  fns="$(_backup_fns)"
+  real="$(command -v tar)"
+  mkdir -p "$t/src/lib" "$t/dest/lib" "$t/trash" "$bin"
+  printf 'new a\n' > "$t/src/lib/a.sh"; printf 'old a\n' > "$t/dest/lib/a.sh"
+  printf 'new c\n' > "$t/src/c.sh"; printf 'old c\n' > "$t/dest/c.sh"
+  printf 'same\n' > "$t/src/b.sh"; printf 'same\n' > "$t/dest/b.sh"
+  printf '#!/bin/sh\ncase "$1" in\n  *x*o*|*o*x*) ;;\n  *x*) cat >/dev/null; echo "tar: lib/a.sh: Cannot change ownership to uid 501, gid 20: Operation not permitted" >&2; exit 2 ;;\nesac\nexec "%s" "$@"\n' "$real" > "$bin/tar"
+  chmod +x "$bin/tar"
+  run env PATH="$bin:$PATH" bash -c 'set -euo pipefail; agmsg_install_op_require() { return 0; }; . "$1"
+    AGMSG_TRASH_COUNT=0; agmsg_stage_overwrite_backups "$2/src" "$2/dest" "$2/trash" 2>"$2/stderr"; echo "count=$AGMSG_TRASH_COUNT"' _ "$fns" "$t"
+  [ "$status" -eq 0 ]
+  [ "$output" = "count=2" ]
+  [ ! -s "$t/stderr" ]
+  [ "$(cat "$t/trash/lib/a.sh")" = "old a" ]
+  [ "$(cat "$t/trash/c.sh")" = "old c" ]
+  [ ! -e "$t/trash/b.sh" ]
+}
+
 @test "uninstall: removes the Antigravity skill" {
   _restore_install --marker .gemini/config
   [ -d "$FAKE_HOME/.gemini/config/skills/agmsg" ]
@@ -5285,6 +5308,39 @@ _in_pty() {
   fi
 }
 
+# Like _in_pty, with <answer> typed at the terminal (the command-name prompt reads it).
+# The input stays open a few seconds: script passes an early end of input on to the
+# terminal, where it would reach the prompt before the answer does.
+_in_pty_typing() {
+  local answer="$1"; shift
+  local clean=(env -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID -u CODEX_SANDBOX -u GEMINI_CLI -u GROK_SESSION_ID)
+  if [ "$(uname -s)" != Linux ]; then
+    { printf '%s\n' "$answer"; sleep 5; } | script -q /dev/null "${clean[@]}" "$@"
+  else
+    { printf '%s\n' "$answer"; sleep 5; } | script -qc "$(printf '%q ' "${clean[@]}" "$@")" /dev/null
+  fi
+}
+
+@test "install: at a terminal a first install asks no command name, installs as agmsg and says how to add a second one" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Command name" <<<"$output")" -eq 0 ]
+  [ -f "$SK/.agmsg" ]
+  [ "$(grep -c "Installed as agmsg. For a second install next to it, run again with --cmd <name>." <<<"$output")" -eq 1 ]
+}
+
+@test "install: at a terminal the command-name question stays when an install is already here" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run _in_pty_typing agmsgtwo env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Command name \[agmsg\]:" <<<"$output")" -eq 1 ]
+  [ -f "$FAKE_HOME/.agents/skills/agmsgtwo/.agmsg" ]
+  [ "$(grep -c "For a second install next to it" <<<"$output")" -eq 0 ]
+}
+
 @test "install: the GitHub star line is never printed when stdout is not a terminal (an agent's shell), fresh or update" {
   run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ "$status" -eq 0 ]
@@ -5480,4 +5536,19 @@ EOF
   run bash -c 'source "$1"; agmsg_install_restart_running_engines "$2" ""' _ "$FNS" "$SKILL"
   grep -Fq "no sync engine was running before this update" <<<"$output"
   [ ! -s "$BATS_TEST_TMPDIR/calls" ]
+}
+
+# A fresh install has no agent running on an old skill, so the advice to close
+# and reopen agents and refresh their destination with actas is only for an
+# install over an existing one.
+@test "install: the restart advice is printed over an existing install, not on a fresh one" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq "Next steps:" <<<"$output"
+  refute grep -Fq "close and reopen each running agent" <<<"$output"
+  refute grep -Fq "actas <existing-agent-name>" <<<"$output"
+
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq "close and reopen each running agent" <<<"$output"
 }

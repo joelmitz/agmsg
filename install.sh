@@ -1388,7 +1388,9 @@ $trash_root/${rel%/*}" ;; esac
     fi
     agmsg_install_op_require || return 1
     if [ "${#rels[@]}" -gt 0 ]; then
-      if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpf - ); then
+      # o: the backup belongs to whoever runs the update. Restoring the archived owners
+      # fails for every file when root may not change owners (some containers).
+      if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpof - ); then
         AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + ${#rels[@]}))
       else
         # tar failed: copy them one by one, as the loop below does
@@ -2645,12 +2647,24 @@ for line in sys.stdin:
 fi
 
 # --- Interactive mode ---
+# The name only matters next to an install that is already here, so a first
+# install asks nothing and takes the default; the closing lines say how to add
+# a second install under another name.
+AGMSG_INSTALL_NAME_DEFAULTED=false
 if [ "$INTERACTIVE" = true ]; then
-  printf "  Command name [agmsg]: "
-  read -r input
-  CMD_NAME="${input:-agmsg}"
-  echo ""
-
+  _agmsg_any_install=false
+  for _agmsg_d in "$AGENTS_DIR"/skills/*/; do
+    [ -f "${_agmsg_d%/}/.agmsg" ] && { _agmsg_any_install=true; break; }
+  done
+  if [ "$_agmsg_any_install" = true ]; then
+    printf "  Command name [agmsg]: "
+    read -r input
+    CMD_NAME="${input:-agmsg}"
+    echo ""
+  else
+    AGMSG_INSTALL_NAME_DEFAULTED=true
+  fi
+  unset _agmsg_any_install _agmsg_d
 fi
 
 # --- Apply defaults ---
@@ -2660,6 +2674,9 @@ if agmsg_state_name_reserved "$CMD_NAME"; then
   exit 1
 fi
 SKILL_DIR="$AGENTS_DIR/skills/$CMD_NAME"
+# Agents can only be running on the old skill when this name already held one.
+AGMSG_INSTALL_OVER_EXISTING=false
+[ ! -d "$SKILL_DIR/scripts" ] || AGMSG_INSTALL_OVER_EXISTING=true
 INSTALLED_VERSION="$(agmsg_source_version)"
 agmsg_install_duet_preflight "$SKILL_DIR" || exit 1
 mkdir -p "$SKILL_DIR" || exit 1
@@ -2893,9 +2910,11 @@ if [ -n "$AGMSG_INSTALL_RESTORE_STOP" ]; then
 fi
 echo ""
 echo "  ✓ Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION)"
+[ "$AGMSG_INSTALL_NAME_DEFAULTED" != true ] \
+  || echo "    Installed as $CMD_NAME. For a second install next to it, run again with --cmd <name>."
 echo ""
 echo "  Next steps:"
-agmsg_install_restart_guidance
+[ "$AGMSG_INSTALL_OVER_EXISTING" != true ] || agmsg_install_restart_guidance
 agmsg_install_daemon_hint "$SKILL_DIR"
 echo "    Run the command to join a team:"
 echo "       Claude Code:  /$CMD_NAME"
