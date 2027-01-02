@@ -60,12 +60,27 @@ setup() {
   _serve "$FIX"
 }
 
-teardown() {
-  local h
+# このテストの各 HOME で動いている agmsgd を止める（strict 指定時は停止失敗でエラー）
+_stop_daemons() {
+  local mode="${1:-best-effort}"
+  local h rc
   for h in "$T/home" "$T"/home-*; do
     [ -f "$h/.agents/skills/agmsg/scripts/agmsg" ] || continue
-    HOME="$h" bash "$h/.agents/skills/agmsg/scripts/agmsg" daemon stop >/dev/null 2>&1 || true
+    if [ "$mode" = "strict" ]; then
+      rc=0
+      HOME="$h" bash "$h/.agents/skills/agmsg/scripts/agmsg" daemon stop || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        printf 'failed to stop agmsgd in %s (rc=%d)\n' "$h" "$rc" >&2
+        return "$rc"
+      fi
+    else
+      HOME="$h" bash "$h/.agents/skills/agmsg/scripts/agmsg" daemon stop >/dev/null 2>&1 || true
+    fi
   done
+}
+
+teardown() {
+  _stop_daemons best-effort
 }
 
 # <home>（既定は今の HOME）の git が、fork の URL を <dir> から取るようにする
@@ -212,6 +227,10 @@ _tree_sum() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 c
   grep -Fq "( c=$COMMIT_B; " "$AGMSG_DUET_SETUP_PATH"
   run env HOME="$T/home-2" bash "$n/scripts/host-setup.sh" my-agents duet
   grep -Fq "( c=$COMMIT_B; " "$AGMSG_DUET_SETUP_PATH"
+  # home と home-2 の agmsgd は起動後の最初の見回りで一度バックアップを書く。home-2 の鍵は
+  # key-of-duet なので、それが下のバックアップより後に書かれると最新の世代が古い鍵になり、
+  # home-3 がそれを復元する（macOS で 2027-01-01 に失敗）。先に止めて順番を決める。
+  _stop_daemons strict
   _duet_backup key-after-update
   mkdir "$T/home-3"; _serve "$FIX" "$T/home-3"
   run env HOME="$T/home-3" bash "$AGMSG_DUET_SETUP_PATH" --turn
