@@ -205,32 +205,47 @@ def load_targets_config(config_path: str) -> dict[str, dict]:
         if not isinstance(name, str) or not SAFE_NAME_RE.fullmatch(name):
             fail_config("invalid target name in config.")
         if not isinstance(spec, dict):
-            fail_config(f"target '{name}' spec must be an object.")
+            targets[name] = {
+                "adapter": "unknown",
+                "url_env": "",
+                "secret_env": None,
+                "sig_header": "X-Webhook-Signature",
+                "expect_status": None,
+                "config_error": "invalid_spec",
+            }
+            continue
         adapter = spec.get("adapter")
-        if adapter not in SUPPORTED_ADAPTERS:
-            fail_config(f"target '{name}' has unsupported adapter.")
         url_env = spec.get("url_env")
-        if not isinstance(url_env, str) or not ENV_NAME_RE.fullmatch(url_env):
-            fail_config(f"target '{name}' requires a valid 'url_env' name.")
         secret_env = spec.get("secret_env")
-        if adapter in ("bearer_webhook", "hmac_webhook"):
-            if not isinstance(secret_env, str) or not ENV_NAME_RE.fullmatch(secret_env):
-                fail_config(f"target '{name}' requires a valid 'secret_env' name.")
-        elif secret_env is not None:
-            fail_config(f"target '{name}' does not accept 'secret_env'.")
         sig_header = spec.get("sig_header", "X-Webhook-Signature")
-        if not isinstance(sig_header, str) or not HEADER_NAME_RE.fullmatch(sig_header):
-            fail_config(f"target '{name}' has invalid 'sig_header'.")
         expect_status = spec.get("expect_status")
-        if expect_status is not None:
-            if not isinstance(expect_status, int) or isinstance(expect_status, bool) or not (200 <= expect_status <= 299):
-                fail_config(f"target '{name}' 'expect_status' must be an integer 200..299.")
+        cfg_err: str | None = None
+        if adapter not in SUPPORTED_ADAPTERS:
+            adapter = "unknown"
+            cfg_err = "unsupported_adapter"
+        elif not isinstance(url_env, str) or not ENV_NAME_RE.fullmatch(url_env):
+            cfg_err = "invalid_url_env"
+        elif adapter in ("bearer_webhook", "hmac_webhook") and (
+            not isinstance(secret_env, str) or not ENV_NAME_RE.fullmatch(secret_env)
+        ):
+            cfg_err = "invalid_secret_env"
+        elif adapter == "slack_webhook" and secret_env is not None:
+            cfg_err = "unexpected_secret_env"
+        elif not isinstance(sig_header, str) or not HEADER_NAME_RE.fullmatch(sig_header):
+            cfg_err = "invalid_sig_header"
+        elif expect_status is not None and (
+            not isinstance(expect_status, int)
+            or isinstance(expect_status, bool)
+            or not (200 <= expect_status <= 299)
+        ):
+            cfg_err = "invalid_expect_status"
         targets[name] = {
             "adapter": adapter,
-            "url_env": url_env,
-            "secret_env": secret_env,
-            "sig_header": sig_header,
-            "expect_status": expect_status,
+            "url_env": url_env if isinstance(url_env, str) else "",
+            "secret_env": secret_env if isinstance(secret_env, str) else None,
+            "sig_header": sig_header if isinstance(sig_header, str) else "X-Webhook-Signature",
+            "expect_status": expect_status if isinstance(expect_status, int) and not isinstance(expect_status, bool) else None,
+            "config_error": cfg_err,
         }
     return targets
 
@@ -577,6 +592,8 @@ def validate_url(url: str, *, allow_loopback_http: bool, require_slack_prefix: b
 def target_config_error(cfg: dict, target: str) -> tuple[str, str | None]:
     spec = cfg["all_targets"][target]
     adapter = spec["adapter"]
+    if spec.get("config_error") is not None:
+        return adapter, spec["config_error"]
     url = os.environ.get(spec["url_env"], "")
     err = validate_url(
         url,
@@ -587,8 +604,11 @@ def target_config_error(cfg: dict, target: str) -> tuple[str, str | None]:
         return adapter, err
     if adapter == "bearer_webhook":
         key = os.environ.get(spec["secret_env"], "")
-        if not key or any(ch.isspace() for ch in key):
+        if not key:
             return adapter, "missing_bearer_key"
+        # Require printable ASCII so HTTP header encoding never raises UnicodeEncodeError.
+        if not re.fullmatch(r"[\x21-\x7e]+", key):
+            return adapter, "invalid_bearer_key"
     elif adapter == "hmac_webhook":
         secret = os.environ.get(spec["secret_env"], "")
         if not secret or "\n" in secret or "\r" in secret:
@@ -629,6 +649,8 @@ def post_json(
         if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
             return "timeout", None
         return "network_error", None
+    except (UnicodeEncodeError, ValueError):
+        return "invalid_request", None
     except OSError:
         return "network_error", None
 

@@ -484,3 +484,77 @@ PY
   if grep -Eq "${BEARER_KEY}|${URL_PATH_SECRET}" "$WORK/state/relay.log"; then return 1; fi
   if grep -Eq "${BEARER_KEY}|${URL_PATH_SECRET}" "$WORK/notify.log"; then return 1; fi
 }
+
+@test "wake-relay: isolates per-target schema errors and rejects non-ASCII bearer keys without dropping triggers" {
+  cat >"$WORK/partial_bad.json" <<'JSON'
+{
+  "targets": {
+    "broken": {
+      "adapter": "bearer_webhook",
+      "url_env": "BROKEN_URL"
+    },
+    "beta": {
+      "adapter": "hmac_webhook",
+      "url_env": "BETA_URL",
+      "secret_env": "BETA_SECRET",
+      "expect_status": 200
+    }
+  }
+}
+JSON
+  mkdir -p -m 700 "$WORK/requests/broken"
+  touch "$WORK/requests/broken/keep_broken"
+  touch "$WORK/requests/beta/run_beta"
+
+  run env -i HOME="$WORK" PATH=/usr/local/bin:/usr/bin:/bin \
+    WAKE_RELAY_ALLOW_LOOPBACK_HTTP=1 \
+    BETA_URL="http://127.0.0.1:${PORT}/beta/${URL_PATH_SECRET}" \
+    BETA_SECRET="$HMAC_KEY" \
+    bash "$SCRIPTS/wake-relay.sh" --config "$WORK/partial_bad.json" --team "demo-team" --dry-run
+  [ "$status" -eq 0 ]
+  case "$output" in *"broken:adapter=bearer_webhook,config=invalid_secret_env"*) ;; *) return 1 ;; esac
+  case "$output" in *"beta:adapter=hmac_webhook,config=ok"*) ;; *) return 1 ;; esac
+
+  run env -i HOME="$WORK" PATH=/usr/local/bin:/usr/bin:/bin \
+    WAKE_RELAY_REQUESTS_DIR="$WORK/requests" \
+    WAKE_RELAY_STATE_DIR="$WORK/state" \
+    WAKE_RELAY_ALLOW_LOOPBACK_HTTP=1 \
+    WAKE_RELAY_NOW_EPOCH=1800008000 \
+    BETA_URL="http://127.0.0.1:${PORT}/beta/${URL_PATH_SECRET}" \
+    BETA_SECRET="$HMAC_KEY" \
+    bash "$SCRIPTS/wake-relay.sh" --config "$WORK/partial_bad.json" --team "demo-team" --once
+  [ "$status" -eq 1 ]
+  [ -f "$WORK/requests/broken/keep_broken" ]
+  [ ! -e "$WORK/requests/beta/run_beta" ]
+  grep -q "target=broken adapter=bearer_webhook result=invalid_secret_env removed=0" "$WORK/state/relay.log"
+  grep -q "target=beta adapter=hmac_webhook result=sent http=200" "$WORK/state/relay.log"
+
+  local non_ascii_key="tökén_secret_value"
+  run env -i HOME="$WORK" PATH=/usr/local/bin:/usr/bin:/bin \
+    WAKE_RELAY_ALLOW_LOOPBACK_HTTP=1 \
+    ALPHA_URL="http://127.0.0.1:${PORT}/alpha/${URL_PATH_SECRET}" \
+    ALPHA_KEY="$non_ascii_key" \
+    bash "$SCRIPTS/wake-relay.sh" --config "$WORK/config.json" --team "demo-team" --target alpha --dry-run
+  [ "$status" -eq 0 ]
+  case "$output" in *"alpha:adapter=bearer_webhook,config=invalid_bearer_key"*) ;; *) return 1 ;; esac
+  case "$output" in *"$non_ascii_key"*) return 1 ;; esac
+
+  touch "$WORK/requests/alpha/keep_nonascii"
+  touch "$WORK/requests/beta/continue_nonascii"
+  run env -i HOME="$WORK" PATH=/usr/local/bin:/usr/bin:/bin \
+    WAKE_RELAY_REQUESTS_DIR="$WORK/requests" \
+    WAKE_RELAY_STATE_DIR="$WORK/state" \
+    WAKE_RELAY_ALLOW_LOOPBACK_HTTP=1 \
+    WAKE_RELAY_NOW_EPOCH=1800008400 \
+    ALPHA_URL="http://127.0.0.1:${PORT}/alpha/${URL_PATH_SECRET}" \
+    ALPHA_KEY="$non_ascii_key" \
+    BETA_URL="http://127.0.0.1:${PORT}/beta/${URL_PATH_SECRET}" \
+    BETA_SECRET="$HMAC_KEY" \
+    bash "$SCRIPTS/wake-relay.sh" --config "$WORK/config.json" --team "demo-team" --once
+  [ "$status" -eq 1 ]
+  [ -f "$WORK/requests/alpha/keep_nonascii" ]
+  [ ! -e "$WORK/requests/beta/continue_nonascii" ]
+  grep -q "target=alpha adapter=bearer_webhook result=invalid_bearer_key removed=0" "$WORK/state/relay.log"
+  if grep -q "$non_ascii_key" "$WORK/state/relay.log"; then return 1; fi
+  if grep -q "UnicodeEncodeError" "$WORK/state/relay.log"; then return 1; fi
+}
