@@ -217,6 +217,10 @@ _tree_sum() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 c
   grep -Fq "( c=$COMMIT_B; " "$AGMSG_DUET_SETUP_PATH"
   run env HOME="$T/home-2" bash "$n/scripts/host-setup.sh" my-agents duet
   grep -Fq "( c=$COMMIT_B; " "$AGMSG_DUET_SETUP_PATH"
+  # home と home-2 の agmsgd は起動後の最初の見回りで一度バックアップを書く。home-2 の鍵は
+  # key-of-duet なので、それが下のバックアップより後に書かれると最新の世代が古い鍵になり、
+  # home-3 がそれを復元する（macOS で 2027-01-01 に失敗）。先に止めて順番を決める。
+  _stop_daemons
   _duet_backup key-after-update
   mkdir "$T/home-3"; _serve "$FIX" "$T/home-3"
   run env HOME="$T/home-3" bash "$AGMSG_DUET_SETUP_PATH" --turn
