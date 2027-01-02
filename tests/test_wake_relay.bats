@@ -170,10 +170,10 @@ run_relay() {
     GAMMA_URL="http://127.0.0.1:${PORT}/gamma/${URL_PATH_SECRET}" \
     bash "$SCRIPTS/wake-relay.sh" --config "$WORK/config.json" --team "demo-team" --dry-run
   [ "$status" -eq 0 ]
-  [[ "$output" == *"alpha:adapter=bearer_webhook,config=ok"* ]]
-  [[ "$output" == *"beta:adapter=hmac_webhook,config=ok"* ]]
-  [[ "$output" == *"gamma:adapter=slack_webhook,config=ok"* ]]
-  [[ "$output" != *"$BEARER_KEY"* && "$output" != *"$HMAC_KEY"* && "$output" != *"$URL_PATH_SECRET"* ]]
+  case "$output" in *"alpha:adapter=bearer_webhook,config=ok"*) ;; *) return 1 ;; esac
+  case "$output" in *"beta:adapter=hmac_webhook,config=ok"*) ;; *) return 1 ;; esac
+  case "$output" in *"gamma:adapter=slack_webhook,config=ok"*) ;; *) return 1 ;; esac
+  case "$output" in *"$BEARER_KEY"*|*"$HMAC_KEY"*|*"$URL_PATH_SECRET"*) return 1 ;; esac
   [ ! -s "$WORK/requests.jsonl" ]
 }
 
@@ -215,7 +215,9 @@ for r in rows:
     assert "SECRET_FILE" not in r["body"]
 PY
 
-  ! grep -Eq "${BEARER_KEY}|${HMAC_KEY}|${URL_PATH_SECRET}|SECRET_FILE|SENSITIVE_BODY" "$WORK/state/relay.log"
+  if grep -Eq "${BEARER_KEY}|${HMAC_KEY}|${URL_PATH_SECRET}|SECRET_FILE|SENSITIVE_BODY" "$WORK/state/relay.log"; then
+    return 1
+  fi
 }
 
 @test "wake-relay: enforces cooldown and hourly limit and discards excess triggers" {
@@ -270,8 +272,8 @@ PY
     ALPHA_KEY="$BEARER_KEY" \
     bash "$SCRIPTS/wake-relay.sh" --config "$WORK/config.json" --team "demo-team" --target alpha --dry-run
   [ "$status" -eq 0 ]
-  [[ "$output" == *"config=invalid_url"* ]]
-  [[ "$output" != *"$BAD_URL_MARKER"* && "$output" != *"Traceback"* ]]
+  case "$output" in *"config=invalid_url"*) ;; *) return 1 ;; esac
+  case "$output" in *"$BAD_URL_MARKER"*|*"Traceback"*) return 1 ;; esac
 
   touch "$WORK/requests/alpha/keep_me"
   touch "$WORK/requests/beta/continue_me"
@@ -293,8 +295,8 @@ PY
   [ ! -e "$WORK/requests/beta/continue_me" ]
   grep -q "target=alpha adapter=bearer_webhook result=invalid_url removed=0" "$WORK/state/relay.log"
   grep -q "target=beta adapter=hmac_webhook result=sent http=200" "$WORK/state/relay.log"
-  ! grep -q "invalid_secret_url" "$WORK/state/relay.log"
-  ! grep -q "invalid_secret_url" "$WORK/notify.log"
+  if grep -q "invalid_secret_url" "$WORK/state/relay.log"; then return 1; fi
+  if grep -q "invalid_secret_url" "$WORK/notify.log"; then return 1; fi
 }
 
 @test "wake-relay: enforces https, Slack host prefix, and blocks redirects" {
@@ -437,8 +439,8 @@ PY
   [ "$status" -eq 0 ]
   grep -q "result=supervisor_failed reason=start_limit_hit" "$WORK/state/relay.log"
 
-  ! grep -Eq "${BEARER_KEY}|${HMAC_KEY}|${URL_PATH_SECRET}|invalid_secret_url|SECRET_FILE|SENSITIVE_BODY" "$WORK/state/relay.log"
-  ! grep -Eq "${BEARER_KEY}|${HMAC_KEY}|${URL_PATH_SECRET}|invalid_secret_url|SECRET_FILE|SENSITIVE_BODY" "$WORK/notify.log"
+  if grep -Eq "${BEARER_KEY}|${HMAC_KEY}|${URL_PATH_SECRET}|invalid_secret_url|SECRET_FILE|SENSITIVE_BODY" "$WORK/state/relay.log"; then return 1; fi
+  if grep -Eq "${BEARER_KEY}|${HMAC_KEY}|${URL_PATH_SECRET}|invalid_secret_url|SECRET_FILE|SENSITIVE_BODY" "$WORK/notify.log"; then return 1; fi
 }
 
 @test "wake-relay: rejects bad config/missing secret/unknown target and logs notify=ok on network error" {
@@ -479,6 +481,6 @@ PY
     bash "$SCRIPTS/wake-relay.sh" --config "$WORK/config.json" --team "demo-team" --target alpha --once
   [ "$status" -eq 1 ]
   grep -q "result=network_error" "$WORK/state/relay.log"
-  ! grep -Eq "${BEARER_KEY}|${URL_PATH_SECRET}" "$WORK/state/relay.log"
-  ! grep -Eq "${BEARER_KEY}|${URL_PATH_SECRET}" "$WORK/notify.log"
+  if grep -Eq "${BEARER_KEY}|${URL_PATH_SECRET}" "$WORK/state/relay.log"; then return 1; fi
+  if grep -Eq "${BEARER_KEY}|${URL_PATH_SECRET}" "$WORK/notify.log"; then return 1; fi
 }
