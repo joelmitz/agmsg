@@ -13,7 +13,7 @@ agmsg SQLite database or team configuration file.
 | --- | --- | --- |
 | `bearer_webhook` | `POST` JSON with `Authorization: Bearer <key>` | Sends only `{event, team, target, ts, id}` (no message body). |
 | `hmac_webhook` | `POST` JSON with `t=<unix>,v1=<hex HMAC-SHA256>` | Signs `<unix>.<raw_body>`. Header defaults to `X-Webhook-Signature` (`sig_header` overrides). |
-| `slack_webhook` | `POST` JSON `{"text":"[agmsg-wake] team=... target=... ts=... id=..."}` | Requires `https://hooks.slack.com/` prefix outside loopback tests. |
+| `slack_webhook` | `POST` JSON `{"text":"[agmsg-wake] team=... target=... ts=... id=..."}` | Requires `https://hooks.slack.com/` prefix outside loopback tests. See [Known limitations](#known-limitations) before relying on it. |
 
 ## Configuration
 
@@ -97,3 +97,9 @@ notices through `scripts/send.sh` (override the path with
 - **No sensitive logging**: Trigger filenames, trigger contents, URLs, tokens,
   HMAC keys, signatures, and message bodies are never logged or sent in
   notifications.
+- **Slack Incoming Webhook delivery does not guarantee agent wakeup**: A
+  successful Slack post (HTTP 2xx) only confirms that Slack accepted the
+  message; it does not mean the receiving agent actually woke up. Incoming
+  Webhook messages are delivered as Bot posts, and some agents or event-driven
+  integrations do not trigger on Bot posts. Before relying on `slack_webhook`,
+  verify end-to-end with a real test that the target agent actually wakes up.
