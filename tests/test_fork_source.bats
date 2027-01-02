@@ -60,12 +60,17 @@ setup() {
   _serve "$FIX"
 }
 
-teardown() {
+# このテストの各 HOME で動いている agmsgd を止める
+_stop_daemons() {
   local h
   for h in "$T/home" "$T"/home-*; do
     [ -f "$h/.agents/skills/agmsg/scripts/agmsg" ] || continue
     HOME="$h" bash "$h/.agents/skills/agmsg/scripts/agmsg" daemon stop >/dev/null 2>&1 || true
   done
+}
+
+teardown() {
+  _stop_daemons
 }
 
 # <home>（既定は今の HOME）の git が、fork の URL を <dir> から取るようにする
